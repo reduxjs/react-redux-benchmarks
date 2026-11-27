@@ -7,16 +7,86 @@ import { instrumentationPlugin } from './plugins/instrumentationPlugin'
 const pkg = require(path.join(process.cwd(), 'package.json'))
 
 const enableInstrumentation = process.argv.includes('--instrument')
+// The profiling react-dom build logs every component render into the
+// performance timeline, which inflates script time for render-heavy versions.
+const useReactProfiling = !process.argv.includes('--no-react-profiling')
+// Adds a `<signals version>-coarse` arm built from the same package, with a
+// global set before the app loads that keeps every signals hook on coarse
+// re-runs instead of promoting it to path signals.
+const buildCoarseArm = process.argv.includes('--coarse-arm')
+
+// `--arms=k2m50,counters,k1-counters` adds one `<signals version>-<arm>` arm
+// per name, each setting signals tuning globals before the app loads:
+// `coarse` keeps every hook coarse, `k<N>` promotes a hook after N unchanged
+// coarse hits, `m<N>` caps promotions per dispatch at N, and `counters`
+// enables the library's operation counters (read back by the runner).
+const argValue = (name: string): string | undefined =>
+  process.argv
+    .find((a) => a.startsWith(`--${name}=`))
+    ?.slice(name.length + 3)
+
+const armNames = [
+  ...(buildCoarseArm ? ['coarse'] : []),
+  ...(argValue('arms')?.split(',').filter(Boolean) ?? []),
+]
+
+function armGlobals(arm: string): string[] {
+  const tokens = arm.split('-')
+  return tokens.map((token) => {
+    if (token === 'coarse') {
+      return 'window.__REACT_REDUX_SIGNALS_COARSE_ONLY__ = true'
+    }
+    if (token === 'counters') {
+      return 'window.__REACT_REDUX_SIGNALS_COUNTERS__ = {}'
+    }
+    const tuning = /^k(\d+)(?:m(\d+))?$|^m(\d+)$/.exec(token)
+    if (!tuning) throw new Error(`Unknown arm token "${token}" in "${arm}"`)
+    const [, after, capWithK, capAlone] = tuning
+    const cap = capWithK ?? capAlone
+    return [
+      after !== undefined
+        ? `window.__REACT_REDUX_SIGNALS_PROMOTE_AFTER__ = ${after}`
+        : '',
+      cap !== undefined
+        ? `window.__REACT_REDUX_SIGNALS_PROMOTE_CAP__ = ${cap}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('; ')
+  })
+}
+
+// Only scenarios named here are built (all when absent).
+const scenarioFilter = argValue('scenarios')?.split(',').filter(Boolean)
 
 const readFolderNames = (searchDir: string) => {
   return glob.sync('*/', { cwd: searchDir }).map((s) => s.replace('/', ''))
 }
 
-const allScenarios = readFolderNames(path.resolve('src/scenarios'))
+const allScenarios = readFolderNames(path.resolve('src/scenarios')).filter(
+  (s) => !scenarioFilter || scenarioFilter.includes(s),
+)
 
-const availableVersions = Object.keys(pkg.dependencies)
+const packageVersions: string[] = Object.keys(pkg.dependencies)
   .filter((key) => key.startsWith('react-redux-'))
   .map((s) => s.replace('react-redux-', ''))
+
+interface ArmInfo {
+  packageVersion: string
+  globals: string[]
+}
+
+const arms = new Map<string, ArmInfo>()
+for (const v of packageVersions) {
+  arms.set(v, { packageVersion: v, globals: [] })
+}
+for (const v of packageVersions.filter((v) => v.includes('signals'))) {
+  for (const arm of armNames) {
+    arms.set(`${v}-${arm}`, { packageVersion: v, globals: armGlobals(arm) })
+  }
+}
+
+const availableVersions = [...arms.keys()]
 
 const outputDir = path.join(__dirname, '../dist')
 
@@ -31,7 +101,8 @@ async function bundle(options: BuildOptions) {
   const outputFolder = path.join('dist', reactReduxVersion, scenarioName)
   const entryPoint = path.join('src/scenarios', scenarioName, 'index.tsx')
 
-  const reactReduxPackageVersion = `react-redux-${reactReduxVersion}`
+  const { packageVersion, globals } = arms.get(reactReduxVersion)!
+  const reactReduxPackageVersion = `react-redux-${packageVersion}`
   const reactReduxPkgDir = path.dirname(
     require.resolve(`${reactReduxPackageVersion}/package.json`),
   )
@@ -111,7 +182,7 @@ async function bundle(options: BuildOptions) {
       'process.env.RR_VERSION': JSON.stringify(reactReduxVersion),
     },
     plugins: [
-      reactDomProfilingPlugin,
+      ...(useReactProfiling ? [reactDomProfilingPlugin] : []),
       reactReduxResolvePlugin,
       babelRuntimeCjsFixPlugin,
       ...(enableInstrumentation ? [instrumentationPlugin()] : []),
@@ -163,10 +234,16 @@ async function bundle(options: BuildOptions) {
   })
 
   // Copy over the HTML host page
-  fs.copyFileSync(
-    'src/common/index.html',
-    path.join(outputFolder, 'index.html'),
-  )
+  let html = fs.readFileSync('src/common/index.html', 'utf8')
+  if (globals.length > 0) {
+    const moduleScript = '<script type="module" src="./app.js"></script>'
+    if (!html.includes(moduleScript)) {
+      throw new Error('index.html is missing the app.js module script')
+    }
+    const globalsScript = `<script>${globals.join('; ')}</script>`
+    html = html.replace(moduleScript, `${globalsScript}\n    ${moduleScript}`)
+  }
+  fs.writeFileSync(path.join(outputFolder, 'index.html'), html)
 }
 
 function generateDistIndex(versions: string[], scenarios: string[]) {
@@ -226,6 +303,7 @@ async function main() {
 }
 
 console.log('Available versions: ', availableVersions)
+console.log('React profiling build: ', useReactProfiling)
 console.log('Available scenarios: ', allScenarios)
 
 main()
