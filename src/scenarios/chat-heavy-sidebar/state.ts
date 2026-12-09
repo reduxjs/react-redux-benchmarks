@@ -1,4 +1,4 @@
-import { createAction, createSlice } from '@reduxjs/toolkit'
+import { createAction, createSelector, createSlice } from '@reduxjs/toolkit'
 import seedrandom from 'seedrandom'
 import {
   channelSelected,
@@ -75,6 +75,24 @@ export function createHeavySidebarReducers(
   return { mentions: mentionsSlice.reducer, layout: layoutSlice.reducer }
 }
 
+// Mention counts for every channel, computed once per `mentions` reference
+// and shared by all rows.
+export const selectMentionCounts = createSelector(
+  [(state: HeavySidebarState) => state.mentions],
+  (mentions) => {
+    const counts: Record<number, number> = {}
+    for (const mention of Object.values(mentions)) {
+      counts[mention.channelId] = (counts[mention.channelId] ?? 0) + 1
+    }
+    return counts
+  },
+)
+
+export const selectMentionCount = (state: HeavySidebarState, channelId: number) =>
+  selectMentionCounts(state)[channelId] ?? 0
+
+export type MentionCountMode = 'enumerate' | 'memo' | 'split'
+
 export interface ChannelRowView {
   name: string
   topic: string
@@ -89,9 +107,15 @@ export interface ChannelRowView {
 // Deliberately heavy and unmemoized, in the style of a row selector written
 // inline: it walks the member list and the whole mentions map and returns a
 // new object every call, so it relies on shallowEqual to avoid re-renders.
+//
+// `mentionCounts` picks where the mention count comes from: 'enumerate'
+// walks the mentions map in every row, 'memo' reads the shared memoized
+// counts, and 'split' leaves the count out (the row reads it with a
+// separate hook).
 export function selectChannelRowView(
   state: HeavySidebarState,
   channelId: number,
+  mentionCounts: MentionCountMode = 'enumerate',
 ): ChannelRowView {
   const channel = state.channels.entities[channelId]
   let onlineCount = 0
@@ -99,8 +123,12 @@ export function selectChannelRowView(
     if (state.presence[userId] === 'online') onlineCount++
   }
   let mentionCount = 0
-  for (const mention of Object.values(state.mentions)) {
-    if (mention.channelId === channelId) mentionCount++
+  if (mentionCounts === 'enumerate') {
+    for (const mention of Object.values(state.mentions)) {
+      if (mention.channelId === channelId) mentionCount++
+    }
+  } else if (mentionCounts === 'memo') {
+    mentionCount = selectMentionCount(state, channelId)
   }
   const preview = channel.memberIds
     .slice(0, 3)

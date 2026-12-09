@@ -13,8 +13,12 @@ import {
   generateInitialState,
   messageReceived,
 } from '../chat-channel-switch/state'
-import { HeavySidebar } from './components'
-import { createHeavySidebarReducers, sidebarToggled } from './state'
+import { createHeavySidebar } from './components'
+import {
+  createHeavySidebarReducers,
+  sidebarToggled,
+  type MentionCountMode,
+} from './state'
 
 export interface HeavySidebarConfig extends ChatConfig {
   // Mentions present in the initial state, spread over random channels.
@@ -24,6 +28,8 @@ export interface HeavySidebarConfig extends ChatConfig {
   // Hide and show the sidebar every this many switch cycles. Showing it
   // mounts every row, and each row runs its heavy selector on subscribe.
   sidebarRemountEvery: number
+  // Where each row's mention count comes from (see selectChannelRowView).
+  mentionCounts: MentionCountMode
 }
 
 export const defaultHeavySidebarConfig: HeavySidebarConfig = {
@@ -35,9 +41,8 @@ export const defaultHeavySidebarConfig: HeavySidebarConfig = {
   initialMentions: 60,
   mentionRate: 0.3,
   sidebarRemountEvery: 4,
+  mentionCounts: 'enumerate',
 }
-
-const extensions: ChatExtensions = { Sidebar: HeavySidebar }
 
 // A sidebar with thousands of rows, each with an inline selector that walks
 // the channel's members and the whole mentions map and builds a new object
@@ -47,6 +52,9 @@ export function runHeavySidebarScenario(
   overrides: Partial<HeavySidebarConfig> = {},
 ) {
   const config = { ...defaultHeavySidebarConfig, ...overrides }
+  const extensions: ChatExtensions = {
+    Sidebar: createHeavySidebar(config.mentionCounts),
+  }
   const initial = generateInitialState(config)
   const store = createChatStore(
     initial,
