@@ -1,87 +1,319 @@
-import * as React from 'react';
-import { Context, MemoExoticComponent, ForwardRefExoticComponent, ComponentType, ComponentClass, ClassAttributes, FunctionComponent, JSX, ReactNode } from 'react';
-import { Action, UnknownAction, Store, Dispatch } from 'redux';
-
+import { Action, Dispatch, Store, UnknownAction } from "redux";
+import * as React from "react";
+import { ClassAttributes, ComponentClass, ComponentType, Context, ForwardRefExoticComponent, FunctionComponent, JSX, MemoExoticComponent, ReactNode } from "react";
+//#region src/utils/Subscription.d.ts
 type VoidFunc = () => void;
 type Listener = {
-    callback: VoidFunc;
-    next: Listener | null;
-    prev: Listener | null;
+  callback: VoidFunc;
+  next: Listener | null;
+  prev: Listener | null;
 };
 declare function createListenerCollection(): {
-    clear(): void;
-    notify(): void;
-    get(): Listener[];
-    subscribe(callback: () => void): () => void;
+  clear(): void;
+  notify(): void;
+  get(): Listener[];
+  subscribe(callback: () => void): () => void;
 };
 type ListenerCollection = ReturnType<typeof createListenerCollection>;
 interface Subscription {
-    addNestedSub: (listener: VoidFunc) => VoidFunc;
-    notifyNestedSubs: VoidFunc;
-    handleChangeWrapper: VoidFunc;
-    isSubscribed: () => boolean;
-    onStateChange?: VoidFunc | null;
-    trySubscribe: VoidFunc;
-    tryUnsubscribe: VoidFunc;
-    getListeners: () => ListenerCollection;
+  addNestedSub: (listener: VoidFunc) => VoidFunc;
+  notifyNestedSubs: VoidFunc;
+  handleChangeWrapper: VoidFunc;
+  isSubscribed: () => boolean;
+  onStateChange?: VoidFunc | null;
+  trySubscribe: VoidFunc;
+  tryUnsubscribe: VoidFunc;
+  getListeners: () => ListenerCollection;
 }
-
+//#endregion
+//#region src/components/Provider.d.ts
+interface ProviderProps<A extends Action<string> = UnknownAction, S = unknown> {
+  /**
+   * The single Redux store in your application.
+   */
+  store: Store<S, A>;
+  /**
+   * An optional server state snapshot. Will be used during initial hydration render if available, to ensure that the UI output is consistent with the HTML generated on the server.
+   */
+  serverState?: S;
+  /**
+   * Optional context to be used internally in react-redux. Use React.createContext() to create a context to be used.
+   * If this is used, you'll need to customize `connect` by supplying the same context provided to the Provider.
+   * Set the initial value to null, and the hooks will error
+   * if this is not overwritten by Provider.
+   */
+  context?: Context<ReactReduxContextValue<S, A> | null>;
+  /**
+   * Determines the frequency of stability checks for all selectors.
+   * This setting overrides the global configuration for
+   * the `useSelector` stability check, allowing you to specify how often
+   * these checks should occur in development mode.
+   *
+   * @since 8.1.0
+   */
+  stabilityCheck?: DevModeCheckFrequency;
+  /**
+   * Determines the frequency of identity function checks for all selectors.
+   * This setting overrides the global configuration for
+   * the `useSelector` identity function check, allowing you to specify how often
+   * these checks should occur in development mode.
+   *
+   * **Note**: Previously referred to as `noopCheck`.
+   *
+   * @since 9.0.0
+   */
+  identityFunctionCheck?: DevModeCheckFrequency;
+  children: ReactNode;
+}
+declare function Provider<A extends Action<string> = UnknownAction, S = unknown>(providerProps: ProviderProps<A, S>): React.JSX.Element;
+//#endregion
+//#region src/components/Context.d.ts
 interface ReactReduxContextValue<SS = any, A extends Action<string> = UnknownAction> extends Pick<ProviderProps, 'stabilityCheck' | 'identityFunctionCheck'> {
-    store: Store<SS, A>;
-    subscription: Subscription;
-    getServerState?: () => SS;
+  store: Store<SS, A>;
+  subscription: Subscription;
+  getServerState?: () => SS;
 }
 declare const ReactReduxContext: Context<ReactReduxContextValue<any, UnknownAction> | null>;
 type ReactReduxContextInstance = typeof ReactReduxContext;
-
+//#endregion
+//#region src/hooks/useSelector.d.ts
 /**
- * Copyright 2015, Yahoo! Inc.
- * Copyrights licensed under the New BSD License. See the accompanying LICENSE file for terms.
+ * The frequency of development mode checks.
+ *
+ * @since 8.1.0
+ * @internal
  */
-
+type DevModeCheckFrequency = 'never' | 'once' | 'always';
+/**
+ * Represents the configuration for development mode checks.
+ *
+ * @since 9.0.0
+ * @internal
+ */
+interface DevModeChecks {
+  /**
+   * Overrides the global stability check for the selector.
+   * - `once` - Run only the first time the selector is called.
+   * - `always` - Run every time the selector is called.
+   * - `never` - Never run the stability check.
+   *
+   * @default 'once'
+   *
+   * @since 8.1.0
+   */
+  stabilityCheck: DevModeCheckFrequency;
+  /**
+   * Overrides the global identity function check for the selector.
+   * - `once` - Run only the first time the selector is called.
+   * - `always` - Run every time the selector is called.
+   * - `never` - Never run the identity function check.
+   *
+   * **Note**: Previously referred to as `noopCheck`.
+   *
+   * @default 'once'
+   *
+   * @since 9.0.0
+   */
+  identityFunctionCheck: DevModeCheckFrequency;
+}
+interface UseSelectorOptions<Selected = unknown> {
+  equalityFn?: EqualityFn<Selected>;
+  /**
+   * `useSelector` performs additional checks in development mode to help
+   * identify and warn about potential issues in selector behavior. This
+   * option allows you to customize the behavior of these checks per selector.
+   *
+   * @since 9.0.0
+   */
+  devModeChecks?: Partial<DevModeChecks>;
+}
+/**
+ * Represents a custom hook that allows you to extract data from the
+ * Redux store state, using a selector function. The selector function
+ * takes the current state as an argument and returns a part of the state
+ * or some derived data. The hook also supports an optional equality
+ * function or options object to customize its behavior.
+ *
+ * @template StateType - The specific type of state this hook operates on.
+ *
+ * @public
+ */
+interface UseSelector<StateType = unknown> {
+  /**
+   * A function that takes a selector function as its first argument.
+   * The selector function is responsible for selecting a part of
+   * the Redux store's state or computing derived data.
+   *
+   * @param selector - A function that receives the current state and returns a part of the state or some derived data.
+   * @param equalityFnOrOptions - An optional equality function or options object for customizing the behavior of the selector.
+   * @returns The selected part of the state or derived data.
+   *
+   * @template TState - The specific type of state this hook operates on.
+   * @template Selected - The type of the value that the selector function will return.
+   */
+  <TState extends StateType = StateType, Selected = unknown>(selector: (state: TState) => Selected, equalityFnOrOptions?: EqualityFn<Selected> | UseSelectorOptions<Selected>): Selected;
+  /**
+   * Creates a "pre-typed" version of {@linkcode useSelector useSelector}
+   * where the `state` type is predefined.
+   *
+   * This allows you to set the `state` type once, eliminating the need to
+   * specify it with every {@linkcode useSelector useSelector} call.
+   *
+   * @returns A pre-typed `useSelector` with the state type already defined.
+   *
+   * @example
+   * ```ts
+   * export const useAppSelector = useSelector.withTypes<RootState>()
+   * ```
+   *
+   * @template OverrideStateType - The specific type of state this hook operates on.
+   *
+   * @since 9.1.0
+   */
+  withTypes: <OverrideStateType extends StateType>() => UseSelector<OverrideStateType>;
+}
+/**
+ * Hook factory, which creates a `useSelector` hook bound to a given context.
+ *
+ * @param {React.Context} [context=ReactReduxContext] Context passed to your `<Provider>`.
+ * @returns {Function} A `useSelector` hook bound to the specified context.
+ */
+declare function createSelectorHook(context?: React.Context<ReactReduxContextValue<any, any> | null>): UseSelector;
+/**
+ * A hook to access the redux store's state. This hook takes a selector function
+ * as an argument. The selector is called with the store state.
+ *
+ * This hook takes an optional equality comparison function as the second parameter
+ * that allows you to customize the way the selected state is compared to determine
+ * whether the component needs to be re-rendered.
+ *
+ * @param {Function} selector the selector function
+ * @param {Function=} equalityFn the function that will be used to determine equality
+ *
+ * @returns {any} the selected state
+ *
+ * @example
+ *
+ * import React from 'react'
+ * import { useSelector } from 'react-redux'
+ *
+ * export const CounterComponent = () => {
+ *   const counter = useSelector(state => state.counter)
+ *   return <div>{counter}</div>
+ * }
+ */
+declare const useSelector: UseSelector<unknown>;
+//#endregion
+//#region src/utils/hoistStatics.d.ts
 declare const REACT_STATICS: {
-    readonly childContextTypes: true;
-    readonly contextType: true;
-    readonly contextTypes: true;
-    readonly defaultProps: true;
-    readonly displayName: true;
-    readonly getDefaultProps: true;
-    readonly getDerivedStateFromError: true;
-    readonly getDerivedStateFromProps: true;
-    readonly mixins: true;
-    readonly propTypes: true;
-    readonly type: true;
+  readonly childContextTypes: true;
+  readonly contextType: true;
+  readonly contextTypes: true;
+  readonly defaultProps: true;
+  readonly displayName: true;
+  readonly getDefaultProps: true;
+  readonly getDerivedStateFromError: true;
+  readonly getDerivedStateFromProps: true;
+  readonly mixins: true;
+  readonly propTypes: true;
+  readonly type: true;
 };
 declare const KNOWN_STATICS: {
-    readonly name: true;
-    readonly length: true;
-    readonly prototype: true;
-    readonly caller: true;
-    readonly callee: true;
-    readonly arguments: true;
-    readonly arity: true;
+  readonly name: true;
+  readonly length: true;
+  readonly prototype: true;
+  readonly caller: true;
+  readonly callee: true;
+  readonly arguments: true;
+  readonly arity: true;
 };
 declare const FORWARD_REF_STATICS: {
-    readonly $$typeof: true;
-    readonly render: true;
-    readonly defaultProps: true;
-    readonly displayName: true;
-    readonly propTypes: true;
+  readonly $$typeof: true;
+  readonly render: true;
+  readonly defaultProps: true;
+  readonly displayName: true;
+  readonly propTypes: true;
 };
 declare const MEMO_STATICS: {
-    readonly $$typeof: true;
-    readonly compare: true;
-    readonly defaultProps: true;
-    readonly displayName: true;
-    readonly propTypes: true;
-    readonly type: true;
+  readonly $$typeof: true;
+  readonly compare: true;
+  readonly defaultProps: true;
+  readonly displayName: true;
+  readonly propTypes: true;
+  readonly type: true;
 };
 type NonReactStatics<Source, C extends {
-    [key: string]: true;
-} = {}> = {
-    [key in Exclude<keyof Source, Source extends MemoExoticComponent<any> ? keyof typeof MEMO_STATICS | keyof C : Source extends ForwardRefExoticComponent<any> ? keyof typeof FORWARD_REF_STATICS | keyof C : keyof typeof REACT_STATICS | keyof typeof KNOWN_STATICS | keyof C>]: Source[key];
+  [key: string]: true;
+} = {}> = { [key in Exclude<keyof Source, Source extends MemoExoticComponent<any> ? keyof typeof MEMO_STATICS | keyof C : Source extends ForwardRefExoticComponent<any> ? keyof typeof FORWARD_REF_STATICS | keyof C : keyof typeof REACT_STATICS | keyof typeof KNOWN_STATICS | keyof C>]: Source[key]; };
+//#endregion
+//#region src/types.d.ts
+type FixTypeLater = any;
+type EqualityFn<T> = (a: T, b: T) => boolean;
+type ExtendedEqualityFn<T, P> = (a: T, b: T, c: P, d: P) => boolean;
+type AnyIfEmpty<T extends object> = keyof T extends never ? any : T;
+type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
+interface DispatchProp<A extends Action<string> = UnknownAction> {
+  dispatch: Dispatch<A>;
+}
+/**
+ * A property P will be present if:
+ * - it is present in DecorationTargetProps
+ *
+ * Its value will be dependent on the following conditions
+ * - if property P is present in InjectedProps and its definition extends the definition
+ *   in DecorationTargetProps, then its definition will be that of DecorationTargetProps[P]
+ * - if property P is not present in InjectedProps then its definition will be that of
+ *   DecorationTargetProps[P]
+ * - if property P is present in InjectedProps but does not extend the
+ *   DecorationTargetProps[P] definition, its definition will be that of InjectedProps[P]
+ */
+type Matching<InjectedProps, DecorationTargetProps> = { [P in keyof DecorationTargetProps]: P extends keyof InjectedProps ? InjectedProps[P] extends DecorationTargetProps[P] ? DecorationTargetProps[P] : InjectedProps[P] : DecorationTargetProps[P]; };
+/**
+ * a property P will be present if :
+ * - it is present in both DecorationTargetProps and InjectedProps
+ * - InjectedProps[P] can satisfy DecorationTargetProps[P]
+ * ie: decorated component can accept more types than decorator is injecting
+ *
+ * For decoration, inject props or ownProps are all optionally
+ * required by the decorated (right hand side) component.
+ * But any property required by the decorated component must be satisfied by the injected property.
+ */
+type Shared<InjectedProps, DecorationTargetProps> = { [P in Extract<keyof InjectedProps, keyof DecorationTargetProps>]?: InjectedProps[P] extends DecorationTargetProps[P] ? DecorationTargetProps[P] : never; };
+type GetProps<C> = C extends ComponentType<infer P> ? C extends ComponentClass<P> ? ClassAttributes<InstanceType<C>> & P : P : never;
+type GetLibraryManagedProps<C> = JSX.LibraryManagedAttributes<C, GetProps<C>>;
+type ConnectedComponent<C extends ComponentType<any>, P> = FunctionComponent<P> & NonReactStatics<C> & {
+  WrappedComponent: C;
 };
-
+type ConnectPropsMaybeWithoutContext<TActualOwnProps> = TActualOwnProps extends {
+  context: any;
+} ? Omit<ConnectProps, 'context'> : ConnectProps;
+type Identity<T> = T;
+type Mapped<T> = Identity<{ [k in keyof T]: T[k]; }>;
+type InferableComponentEnhancerWithProps<TInjectedProps, TNeedsProps> = <C extends ComponentType<Matching<TInjectedProps, GetProps<C>>>>(component: C) => ConnectedComponent<C, Mapped<DistributiveOmit<GetLibraryManagedProps<C>, keyof Shared<TInjectedProps, GetLibraryManagedProps<C>>> & TNeedsProps & ConnectPropsMaybeWithoutContext<TNeedsProps & GetProps<C>>>>;
+type InferableComponentEnhancer<TInjectedProps> = InferableComponentEnhancerWithProps<TInjectedProps, {}>;
+type InferThunkActionCreatorType<TActionCreator extends (...args: any[]) => any> = TActionCreator extends ((...args: infer TParams) => (...args: any[]) => infer TReturn) ? (...args: TParams) => TReturn : TActionCreator;
+type HandleThunkActionCreator<TActionCreator> = TActionCreator extends ((...args: any[]) => any) ? InferThunkActionCreatorType<TActionCreator> : TActionCreator;
+type ResolveThunks<TDispatchProps> = TDispatchProps extends {
+  [key: string]: any;
+} ? { [C in keyof TDispatchProps]: HandleThunkActionCreator<TDispatchProps[C]>; } : TDispatchProps;
+/**
+ * This interface allows you to easily create a hook that is properly typed for your
+ * store's root state.
+ *
+ * @example
+ *
+ * interface RootState {
+ *   property: string;
+ * }
+ *
+ * const useTypedSelector: TypedUseSelectorHook<RootState> = useSelector;
+ */
+interface TypedUseSelectorHook<TState> {
+  <TSelected>(selector: (state: TState) => TSelected, equalityFn?: EqualityFn<TSelected>): TSelected;
+  <Selected = unknown>(selector: (state: TState) => Selected, options?: UseSelectorOptions<Selected>): Selected;
+}
+//#endregion
+//#region src/connect/selectorFactory.d.ts
 type SelectorFactory<S, TProps, TOwnProps, TFactoryOptions> = (dispatch: Dispatch<Action<string>>, factoryOptions: TFactoryOptions) => Selector<S, TProps, TOwnProps>;
 type Selector<S, TProps, TOwnProps = null> = TOwnProps extends null | undefined ? (state: S) => TProps : (state: S, ownProps: TOwnProps) => TProps;
 type MapStateToProps<TStateProps, TOwnProps, State> = (state: State, ownProps: TOwnProps) => TStateProps;
@@ -93,27 +325,28 @@ type MapDispatchToPropsFactory<TDispatchProps, TOwnProps> = (dispatch: Dispatch<
 type MapDispatchToPropsParam<TDispatchProps, TOwnProps> = MapDispatchToPropsFactory<TDispatchProps, TOwnProps> | MapDispatchToProps<TDispatchProps, TOwnProps>;
 type MapDispatchToPropsNonObject<TDispatchProps, TOwnProps> = MapDispatchToPropsFactory<TDispatchProps, TOwnProps> | MapDispatchToPropsFunction<TDispatchProps, TOwnProps>;
 type MergeProps<TStateProps, TDispatchProps, TOwnProps, TMergedProps> = (stateProps: TStateProps, dispatchProps: TDispatchProps, ownProps: TOwnProps) => TMergedProps;
-
+//#endregion
+//#region src/components/connect.d.ts
+type MapStateToPropsParamForMergeProps<TStateProps, TOwnProps, State> = ((state: State, ownProps: TOwnProps) => TStateProps | MapStateToProps<TStateProps, TOwnProps, State>) | null | undefined;
 interface ConnectProps {
-    /** A custom Context instance that the component can use to access the store from an alternate Provider using that same Context instance */
-    context?: ReactReduxContextInstance;
-    /** A Redux store instance to be used for subscriptions instead of the store from a Provider */
-    store?: Store;
+  /** A custom Context instance that the component can use to access the store from an alternate Provider using that same Context instance */
+  context?: ReactReduxContextInstance;
+  /** A Redux store instance to be used for subscriptions instead of the store from a Provider */
+  store?: Store;
 }
 /**
  * Infers the type of props that a connector will inject into a component.
  */
 type ConnectedProps<TConnector> = TConnector extends InferableComponentEnhancerWithProps<infer TInjectedProps, any> ? unknown extends TInjectedProps ? TConnector extends InferableComponentEnhancer<infer TInjectedProps> ? TInjectedProps : never : TInjectedProps : never;
 interface ConnectOptions<State = unknown, TStateProps = {}, TOwnProps = {}, TMergedProps = {}> {
-    forwardRef?: boolean;
-    context?: typeof ReactReduxContext;
-    areStatesEqual?: (nextState: State, prevState: State, nextOwnProps: TOwnProps, prevOwnProps: TOwnProps) => boolean;
-    areOwnPropsEqual?: (nextOwnProps: TOwnProps, prevOwnProps: TOwnProps) => boolean;
-    areStatePropsEqual?: (nextStateProps: TStateProps, prevStateProps: TStateProps) => boolean;
-    areMergedPropsEqual?: (nextMergedProps: TMergedProps, prevMergedProps: TMergedProps) => boolean;
+  forwardRef?: boolean;
+  context?: typeof ReactReduxContext;
+  areStatesEqual?: (nextState: State, prevState: State, nextOwnProps: TOwnProps, prevOwnProps: TOwnProps) => boolean;
+  areOwnPropsEqual?: (nextOwnProps: TOwnProps, prevOwnProps: TOwnProps) => boolean;
+  areStatePropsEqual?: (nextStateProps: TStateProps, prevStateProps: TStateProps) => boolean;
+  areMergedPropsEqual?: (nextMergedProps: TMergedProps, prevMergedProps: TMergedProps) => boolean;
 }
 /**
-
  *
  * Connects a React component to a Redux store.
  *
@@ -134,37 +367,63 @@ interface ConnectOptions<State = unknown, TStateProps = {}, TOwnProps = {}, TMer
  * @param options
  */
 interface Connect<DefaultState = unknown> {
-    (): InferableComponentEnhancer<DispatchProp>;
-    /** mapState only */
-    <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>): InferableComponentEnhancerWithProps<TStateProps & DispatchProp, TOwnProps>;
-    /** mapDispatch only (as a function) */
-    <no_state = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsNonObject<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
-    /** mapDispatch only (as an object) */
-    <no_state = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<ResolveThunks<TDispatchProps>, TOwnProps>;
-    /** mapState and mapDispatch (as a function)*/
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsNonObject<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
-    /** mapState and mapDispatch (nullish) */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined): InferableComponentEnhancerWithProps<TStateProps, TOwnProps>;
-    /** mapState and mapDispatch (as an object) */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
-    /** mergeProps only */
-    <no_state = {}, no_dispatch = {}, TOwnProps = {}, TMergedProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: null | undefined, mergeProps: MergeProps<undefined, DispatchProp, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
-    /** mapState and mergeProps */
-    <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, TMergedProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined, mergeProps: MergeProps<TStateProps, DispatchProp, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
-    /** mapDispatch (as a object) and mergeProps */
-    <no_state = {}, TDispatchProps = {}, TOwnProps = {}, TMergedProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: MergeProps<undefined, TDispatchProps, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
-    /** mapState and options */
-    <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<DispatchProp & TStateProps, TOwnProps>;
-    /** mapDispatch (as a function) and options */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsNonObject<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<{}, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
-    /** mapDispatch (as an object) and options*/
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<{}, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<ResolveThunks<TDispatchProps>, TOwnProps>;
-    /** mapState,  mapDispatch (as a function), and options */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsNonObject<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
-    /** mapState,  mapDispatch (as an object), and options */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
-    /** mapState, mapDispatch, mergeProps, and options */
-    <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, TMergedProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParam<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: MergeProps<TStateProps, TDispatchProps, TOwnProps, TMergedProps>, options?: ConnectOptions<State, TStateProps, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
+  (): InferableComponentEnhancer<DispatchProp>;
+  /** mapState only (as a factory) */
+  <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>): InferableComponentEnhancerWithProps<TStateProps & DispatchProp, TOwnProps>;
+  /** mapState only */
+  <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined): InferableComponentEnhancerWithProps<TStateProps & DispatchProp, TOwnProps>;
+  /** mapDispatch only (as a factory) */
+  <no_state = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
+  /** mapDispatch only (as a function) */
+  <no_state = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
+  /** mapDispatch only (as an object) */
+  <no_state = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mapState (as a factory) and mapDispatch (as a factory) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState (as a factory) and mapDispatch (as a function) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState and mapDispatch (as a factory) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState and mapDispatch (as a function)*/
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState (as a factory) and mapDispatch (nullish) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined): InferableComponentEnhancerWithProps<TStateProps, TOwnProps>;
+  /** mapState and mapDispatch (nullish) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: null | undefined): InferableComponentEnhancerWithProps<TStateProps, TOwnProps>;
+  /** mapState (as a factory) and mapDispatch (as an object) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mapState and mapDispatch (as an object) */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mergeProps only */
+  <no_state = {}, no_dispatch = {}, TOwnProps = {}, TMergedProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: null | undefined, mergeProps: MergeProps<undefined, DispatchProp, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
+  /** mapState and mergeProps */
+  <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, TMergedProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParamForMergeProps<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined, mergeProps: MergeProps<TStateProps, DispatchProp, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
+  /** mapDispatch (as a object) and mergeProps */
+  <no_state = {}, TDispatchProps = {}, TOwnProps = {}, TMergedProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: MergeProps<undefined, TDispatchProps, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
+  /** mapState (as a factory) and options */
+  <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: null | undefined, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<DispatchProp & TStateProps, TOwnProps>;
+  /** mapState and options */
+  <TStateProps = {}, no_dispatch = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: null | undefined, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<DispatchProp & TStateProps, TOwnProps>;
+  /** mapDispatch (as a factory) and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<{}, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
+  /** mapDispatch (as a function) and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<{}, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TDispatchProps, TOwnProps>;
+  /** mapDispatch (as an object) and options*/
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}>(mapStateToProps: null | undefined, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<{}, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mapState (as a factory), mapDispatch (as a factory), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState (as a factory), mapDispatch (as a function), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState, mapDispatch (as a factory), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToPropsFactory<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState,  mapDispatch (as a function), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToPropsFunction<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & TDispatchProps, TOwnProps>;
+  /** mapState (as a factory), mapDispatch (as an object), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsFactory<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mapState,  mapDispatch (as an object), and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, State = DefaultState>(mapStateToProps: MapStateToProps<TStateProps, TOwnProps, State> | null | undefined, mapDispatchToProps: MapDispatchToProps<TDispatchProps, TOwnProps>, mergeProps: null | undefined, options: ConnectOptions<State, TStateProps, TOwnProps>): InferableComponentEnhancerWithProps<TStateProps & ResolveThunks<TDispatchProps>, TOwnProps>;
+  /** mapState, mapDispatch, mergeProps, and options */
+  <TStateProps = {}, TDispatchProps = {}, TOwnProps = {}, TMergedProps = {}, State = DefaultState>(mapStateToProps: MapStateToPropsParamForMergeProps<TStateProps, TOwnProps, State>, mapDispatchToProps: MapDispatchToPropsParam<TDispatchProps, TOwnProps>, mergeProps: MergeProps<TStateProps, TDispatchProps, TOwnProps, TMergedProps>, options?: ConnectOptions<State, TStateProps, TOwnProps, TMergedProps>): InferableComponentEnhancerWithProps<TMergedProps, TOwnProps>;
 }
 /**
  *  * @deprecated
@@ -186,272 +445,18 @@ declare const connect: Connect;
  * See https://react-redux.js.org/api/hooks
  */
 declare const legacy_connect: Connect;
-
-type FixTypeLater = any;
-type EqualityFn<T> = (a: T, b: T) => boolean;
-type ExtendedEqualityFn<T, P> = (a: T, b: T, c: P, d: P) => boolean;
-type AnyIfEmpty<T extends object> = keyof T extends never ? any : T;
-type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
-interface DispatchProp<A extends Action<string> = UnknownAction> {
-    dispatch: Dispatch<A>;
-}
-/**
- * A property P will be present if:
- * - it is present in DecorationTargetProps
- *
- * Its value will be dependent on the following conditions
- * - if property P is present in InjectedProps and its definition extends the definition
- *   in DecorationTargetProps, then its definition will be that of DecorationTargetProps[P]
- * - if property P is not present in InjectedProps then its definition will be that of
- *   DecorationTargetProps[P]
- * - if property P is present in InjectedProps but does not extend the
- *   DecorationTargetProps[P] definition, its definition will be that of InjectedProps[P]
- */
-type Matching<InjectedProps, DecorationTargetProps> = {
-    [P in keyof DecorationTargetProps]: P extends keyof InjectedProps ? InjectedProps[P] extends DecorationTargetProps[P] ? DecorationTargetProps[P] : InjectedProps[P] : DecorationTargetProps[P];
-};
-/**
- * a property P will be present if :
- * - it is present in both DecorationTargetProps and InjectedProps
- * - InjectedProps[P] can satisfy DecorationTargetProps[P]
- * ie: decorated component can accept more types than decorator is injecting
- *
- * For decoration, inject props or ownProps are all optionally
- * required by the decorated (right hand side) component.
- * But any property required by the decorated component must be satisfied by the injected property.
- */
-type Shared<InjectedProps, DecorationTargetProps> = {
-    [P in Extract<keyof InjectedProps, keyof DecorationTargetProps>]?: InjectedProps[P] extends DecorationTargetProps[P] ? DecorationTargetProps[P] : never;
-};
-type GetProps<C> = C extends ComponentType<infer P> ? C extends ComponentClass<P> ? ClassAttributes<InstanceType<C>> & P : P : never;
-type GetLibraryManagedProps<C> = JSX.LibraryManagedAttributes<C, GetProps<C>>;
-type ConnectedComponent<C extends ComponentType<any>, P> = FunctionComponent<P> & NonReactStatics<C> & {
-    WrappedComponent: C;
-};
-type ConnectPropsMaybeWithoutContext<TActualOwnProps> = TActualOwnProps extends {
-    context: any;
-} ? Omit<ConnectProps, 'context'> : ConnectProps;
-type Identity<T> = T;
-type Mapped<T> = Identity<{
-    [k in keyof T]: T[k];
-}>;
-type InferableComponentEnhancerWithProps<TInjectedProps, TNeedsProps> = <C extends ComponentType<Matching<TInjectedProps, GetProps<C>>>>(component: C) => ConnectedComponent<C, Mapped<DistributiveOmit<GetLibraryManagedProps<C>, keyof Shared<TInjectedProps, GetLibraryManagedProps<C>>> & TNeedsProps & ConnectPropsMaybeWithoutContext<TNeedsProps & GetProps<C>>>>;
-type InferableComponentEnhancer<TInjectedProps> = InferableComponentEnhancerWithProps<TInjectedProps, {}>;
-type InferThunkActionCreatorType<TActionCreator extends (...args: any[]) => any> = TActionCreator extends (...args: infer TParams) => (...args: any[]) => infer TReturn ? (...args: TParams) => TReturn : TActionCreator;
-type HandleThunkActionCreator<TActionCreator> = TActionCreator extends (...args: any[]) => any ? InferThunkActionCreatorType<TActionCreator> : TActionCreator;
-type ResolveThunks<TDispatchProps> = TDispatchProps extends {
-    [key: string]: any;
-} ? {
-    [C in keyof TDispatchProps]: HandleThunkActionCreator<TDispatchProps[C]>;
-} : TDispatchProps;
-/**
- * This interface allows you to easily create a hook that is properly typed for your
- * store's root state.
- *
- * @example
- *
- * interface RootState {
- *   property: string;
- * }
- *
- * const useTypedSelector: TypedUseSelectorHook<RootState> = useSelector;
- */
-interface TypedUseSelectorHook<TState> {
-    <TSelected>(selector: (state: TState) => TSelected, equalityFn?: EqualityFn<NoInfer$1<TSelected>>): TSelected;
-    <Selected = unknown>(selector: (state: TState) => Selected, options?: UseSelectorOptions<Selected>): Selected;
-}
-type NoInfer$1<T> = [T][T extends any ? 0 : never];
-
-/**
- * The frequency of development mode checks.
- *
- * @since 8.1.0
- * @internal
- */
-type DevModeCheckFrequency = 'never' | 'once' | 'always';
-/**
- * Represents the configuration for development mode checks.
- *
- * @since 9.0.0
- * @internal
- */
-interface DevModeChecks {
-    /**
-     * Overrides the global stability check for the selector.
-     * - `once` - Run only the first time the selector is called.
-     * - `always` - Run every time the selector is called.
-     * - `never` - Never run the stability check.
-     *
-     * @default 'once'
-     *
-     * @since 8.1.0
-     */
-    stabilityCheck: DevModeCheckFrequency;
-    /**
-     * Overrides the global identity function check for the selector.
-     * - `once` - Run only the first time the selector is called.
-     * - `always` - Run every time the selector is called.
-     * - `never` - Never run the identity function check.
-     *
-     * **Note**: Previously referred to as `noopCheck`.
-     *
-     * @default 'once'
-     *
-     * @since 9.0.0
-     */
-    identityFunctionCheck: DevModeCheckFrequency;
-}
-interface UseSelectorOptions<Selected = unknown> {
-    equalityFn?: EqualityFn<Selected>;
-    /**
-     * `useSelector` performs additional checks in development mode to help
-     * identify and warn about potential issues in selector behavior. This
-     * option allows you to customize the behavior of these checks per selector.
-     *
-     * @since 9.0.0
-     */
-    devModeChecks?: Partial<DevModeChecks>;
-}
-/**
- * Represents a custom hook that allows you to extract data from the
- * Redux store state, using a selector function. The selector function
- * takes the current state as an argument and returns a part of the state
- * or some derived data. The hook also supports an optional equality
- * function or options object to customize its behavior.
- *
- * @template StateType - The specific type of state this hook operates on.
- *
- * @public
- */
-interface UseSelector<StateType = unknown> {
-    /**
-     * A function that takes a selector function as its first argument.
-     * The selector function is responsible for selecting a part of
-     * the Redux store's state or computing derived data.
-     *
-     * @param selector - A function that receives the current state and returns a part of the state or some derived data.
-     * @param equalityFnOrOptions - An optional equality function or options object for customizing the behavior of the selector.
-     * @returns The selected part of the state or derived data.
-     *
-     * @template TState - The specific type of state this hook operates on.
-     * @template Selected - The type of the value that the selector function will return.
-     */
-    <TState extends StateType = StateType, Selected = unknown>(selector: (state: TState) => Selected, equalityFnOrOptions?: EqualityFn<Selected> | UseSelectorOptions<Selected>): Selected;
-    /**
-     * Creates a "pre-typed" version of {@linkcode useSelector useSelector}
-     * where the `state` type is predefined.
-     *
-     * This allows you to set the `state` type once, eliminating the need to
-     * specify it with every {@linkcode useSelector useSelector} call.
-     *
-     * @returns A pre-typed `useSelector` with the state type already defined.
-     *
-     * @example
-     * ```ts
-     * export const useAppSelector = useSelector.withTypes<RootState>()
-     * ```
-     *
-     * @template OverrideStateType - The specific type of state this hook operates on.
-     *
-     * @since 9.1.0
-     */
-    withTypes: <OverrideStateType extends StateType>() => UseSelector<OverrideStateType>;
-}
-/**
- * Hook factory, which creates a `useSelector` hook bound to a given context.
- *
- * @param {React.Context} [context=ReactReduxContext] Context passed to your `<Provider>`.
- * @returns {Function} A `useSelector` hook bound to the specified context.
- */
-declare function createSelectorHook(context?: React.Context<ReactReduxContextValue<any, any> | null>): UseSelector;
-
-interface ProviderProps<A extends Action<string> = UnknownAction, S = unknown> {
-    /**
-     * The single Redux store in your application.
-     */
-    store: Store<S, A>;
-    /**
-     * An optional server state snapshot. Will be used during initial hydration render if available, to ensure that the UI output is consistent with the HTML generated on the server.
-     */
-    serverState?: S;
-    /**
-     * Optional context to be used internally in react-redux. Use React.createContext() to create a context to be used.
-     * If this is used, you'll need to customize `connect` by supplying the same context provided to the Provider.
-     * Set the initial value to null, and the hooks will error
-     * if this is not overwritten by Provider.
-     */
-    context?: Context<ReactReduxContextValue<S, A> | null>;
-    /**
-     * Determines the frequency of stability checks for all selectors.
-     * This setting overrides the global configuration for
-     * the `useSelector` stability check, allowing you to specify how often
-     * these checks should occur in development mode.
-     *
-     * @since 8.1.0
-     */
-    stabilityCheck?: DevModeCheckFrequency;
-    /**
-     * Determines the frequency of identity function checks for all selectors.
-     * This setting overrides the global configuration for
-     * the `useSelector` identity function check, allowing you to specify how often
-     * these checks should occur in development mode.
-     *
-     * **Note**: Previously referred to as `noopCheck`.
-     *
-     * @since 9.0.0
-     */
-    identityFunctionCheck?: DevModeCheckFrequency;
-    children: ReactNode;
-}
-
-/**
- * Implemented by `pathSignalRegistry`. A signal node created with an
- * owner calls `release` when it loses its last subscriber.
- */
-interface SignalOwner {
-    /**
-     * Drop the registry bookkeeping for `pathKey`, but only if `node` is
-     * still the signal currently registered at that path.
-     *
-     * The identity check matters: `prune()` can delete a signal and a
-     * later `getOrCreate` can install a fresh one at the same path before
-     * the old node's links are torn down. Releasing on path alone would
-     * then evict a live signal.
-     */
-    release(pathKey: string, node: ReactiveSignal<unknown>): void;
-}
-
-interface ReactiveSignal<T> {
-    get(): T;
-    set(value: T): void;
-}
-interface ReactiveComputed<T> {
-    get(): T;
-}
-interface SignalEngine {
-    /**
-     * Create a signal. When `owner` and `path` are supplied, the signal
-     * calls `owner.release(path, node)` as soon as it loses its last
-     * subscriber, which is how `pathSignalRegistry` drops a path once no
-     * mounted component watches it.
-     */
-    signal<T>(value: T, owner?: SignalOwner, path?: string): ReactiveSignal<T>;
-    computed<T>(fn: () => T): ReactiveComputed<T>;
-    /** Create an effect. Returns a dispose function that stops it. */
-    effect(fn: () => void): () => void;
-    batch(fn: () => void): void;
-    createScope(): SignalScope;
-}
-interface SignalScope {
-    run<T>(fn: () => T): T;
-    stop(): void;
-}
-
-interface SignalProviderProps<A extends Action<string> = UnknownAction, S = unknown> extends ProviderProps<A, S> {
-    engine?: SignalEngine;
-}
-declare function SignalProvider<S extends object, A extends Action = UnknownAction>(providerProps: SignalProviderProps<A, S>): React.JSX.Element;
-
+//#endregion
+//#region src/utils/shallowEqual.d.ts
+declare function shallowEqual(objA: any, objB: any): boolean;
+//#endregion
+//#region src/utils/batch.d.ts
+declare function defaultNoopBatch(callback: () => void): void;
+//#endregion
+//#region src/signals/SignalProvider.d.ts
+interface SignalProviderProps<A extends Action<string> = UnknownAction, S = unknown> extends ProviderProps<A, S> {}
+declare function SignalProvider<A extends Action<string> = UnknownAction, S extends object = object>(providerProps: SignalProviderProps<A, S>): React.JSX.Element;
+//#endregion
+//#region src/signals/useSignalSelector.d.ts
 /**
  * The signal-based `useSignalSelector` hook, including the `withTypes`
  * helper for creating a pre-typed version:
@@ -461,17 +466,49 @@ declare function SignalProvider<S extends object, A extends Action = UnknownActi
  * ```
  */
 interface UseSignalSelector<StateType = unknown> {
-    <TState extends StateType = StateType, Selected = unknown>(selector: (state: TState) => Selected, equalityFnOrOptions?: EqualityFn<NoInfer<Selected>> | UseSelectorOptions<NoInfer<Selected>>): Selected;
-    withTypes: <OverrideStateType extends StateType>() => UseSignalSelector<OverrideStateType>;
+  <TState extends StateType = StateType, Selected = unknown>(selector: (state: TState) => Selected, equalityFnOrOptions?: EqualityFn<NoInfer<Selected>> | UseSelectorOptions<NoInfer<Selected>>): Selected;
+  withTypes: <OverrideStateType extends StateType>() => UseSignalSelector<OverrideStateType>;
 }
+/**
+ * Hook factory, which creates a `useSignalSelector` hook bound to a given
+ * context. Mirrors stock `createSelectorHook`.
+ *
+ * The context must be provided by a `<SignalProvider context={...}>` —
+ * the returned hook validates that the context value carries the signal
+ * registry.
+ *
+ * @param context - Context passed to your `<SignalProvider>`.
+ * @returns A `useSignalSelector` hook bound to the given context.
+ */
+declare function createSignalSelectorHook(context?: Context<ReactReduxContextValue<any, any> | null>): UseSignalSelector;
 declare const useSignalSelector: UseSignalSelector<unknown>;
-
+//#endregion
+//#region src/signals/proxyIdentity.d.ts
+/**
+ * Get the raw target object from a tracking proxy, or the value itself if not a proxy.
+ *
+ * Use this when you need identity comparison between values that may be
+ * tracking proxies. Since `proxy === rawObject` is always `false` in JS,
+ * unwrapping both sides allows correct identity checks:
+ *
+ * ```ts
+ * import { unwrap } from 'react-redux/signals'
+ *
+ * const selector = (state) => {
+ *   const current = unwrap(state.current)
+ *   return state.items.find(item => unwrap(item) === current)
+ * }
+ * ```
+ *
+ * `unwrap` itself registers no dependency. Safe to call on non-proxy
+ * values — returns them unchanged.
+ *
+ * @param value - The value to unwrap (proxy or raw)
+ * @returns The raw target object, or the original value if not a tracking proxy
+ */
 declare function unwrap<T>(value: T): T;
-
-declare function shallowEqual(objA: any, objB: any): boolean;
-
-declare function defaultNoopBatch(callback: () => void): void;
-
+//#endregion
+//#region src/hooks/useDispatch.d.ts
 /**
  * Represents a custom hook that provides a dispatch function
  * from the Redux store.
@@ -482,33 +519,33 @@ declare function defaultNoopBatch(callback: () => void): void;
  * @public
  */
 interface UseDispatch<DispatchType extends Dispatch<UnknownAction> = Dispatch<UnknownAction>> {
-    /**
-     * Returns the dispatch function from the Redux store.
-     *
-     * @returns The dispatch function from the Redux store.
-     *
-     * @template AppDispatch - The specific type of the dispatch function.
-     */
-    <AppDispatch extends DispatchType = DispatchType>(): AppDispatch;
-    /**
-     * Creates a "pre-typed" version of {@linkcode useDispatch useDispatch}
-     * where the type of the `dispatch` function is predefined.
-     *
-     * This allows you to set the `dispatch` type once, eliminating the need to
-     * specify it with every {@linkcode useDispatch useDispatch} call.
-     *
-     * @returns A pre-typed `useDispatch` with the dispatch type already defined.
-     *
-     * @example
-     * ```ts
-     * export const useAppDispatch = useDispatch.withTypes<AppDispatch>()
-     * ```
-     *
-     * @template OverrideDispatchType - The specific type of the dispatch function.
-     *
-     * @since 9.1.0
-     */
-    withTypes: <OverrideDispatchType extends DispatchType>() => UseDispatch<OverrideDispatchType>;
+  /**
+   * Returns the dispatch function from the Redux store.
+   *
+   * @returns The dispatch function from the Redux store.
+   *
+   * @template AppDispatch - The specific type of the dispatch function.
+   */
+  <AppDispatch extends DispatchType = DispatchType>(): AppDispatch;
+  /**
+   * Creates a "pre-typed" version of {@linkcode useDispatch useDispatch}
+   * where the type of the `dispatch` function is predefined.
+   *
+   * This allows you to set the `dispatch` type once, eliminating the need to
+   * specify it with every {@linkcode useDispatch useDispatch} call.
+   *
+   * @returns A pre-typed `useDispatch` with the dispatch type already defined.
+   *
+   * @example
+   * ```ts
+   * export const useAppDispatch = useDispatch.withTypes<AppDispatch>()
+   * ```
+   *
+   * @template OverrideDispatchType - The specific type of the dispatch function.
+   *
+   * @since 9.1.0
+   */
+  withTypes: <OverrideDispatchType extends DispatchType>() => UseDispatch<OverrideDispatchType>;
 }
 /**
  * Hook factory, which creates a `useDispatch` hook bound to a given context.
@@ -539,7 +576,8 @@ declare function createDispatchHook<StateType = unknown, ActionType extends Acti
  * }
  */
 declare const useDispatch: UseDispatch<Dispatch<UnknownAction>>;
-
+//#endregion
+//#region src/hooks/useStore.d.ts
 /**
  * Represents a type that extracts the action type from a given Redux store.
  *
@@ -558,40 +596,40 @@ type ExtractStoreActionType<StoreType extends Store> = StoreType extends Store<a
  * @public
  */
 interface UseStore<StoreType extends Store> {
-    /**
-     * Returns the Redux store instance.
-     *
-     * @returns The Redux store instance.
-     */
-    (): StoreType;
-    /**
-     * Returns the Redux store instance with specific state and action types.
-     *
-     * @returns The Redux store with the specified state and action types.
-     *
-     * @template StateType - The specific type of the state used in the store.
-     * @template ActionType - The specific type of the actions used in the store.
-     */
-    <StateType extends ReturnType<StoreType['getState']> = ReturnType<StoreType['getState']>, ActionType extends Action = ExtractStoreActionType<Store>>(): Store<StateType, ActionType>;
-    /**
-     * Creates a "pre-typed" version of {@linkcode useStore useStore}
-     * where the type of the Redux `store` is predefined.
-     *
-     * This allows you to set the `store` type once, eliminating the need to
-     * specify it with every {@linkcode useStore useStore} call.
-     *
-     * @returns A pre-typed `useStore` with the store type already defined.
-     *
-     * @example
-     * ```ts
-     * export const useAppStore = useStore.withTypes<AppStore>()
-     * ```
-     *
-     * @template OverrideStoreType - The specific type of the Redux store that gets returned.
-     *
-     * @since 9.1.0
-     */
-    withTypes: <OverrideStoreType extends StoreType>() => UseStore<OverrideStoreType>;
+  /**
+   * Returns the Redux store instance.
+   *
+   * @returns The Redux store instance.
+   */
+  (): StoreType;
+  /**
+   * Returns the Redux store instance with specific state and action types.
+   *
+   * @returns The Redux store with the specified state and action types.
+   *
+   * @template StateType - The specific type of the state used in the store.
+   * @template ActionType - The specific type of the actions used in the store.
+   */
+  <StateType extends ReturnType<StoreType['getState']> = ReturnType<StoreType['getState']>, ActionType extends Action = ExtractStoreActionType<Store>>(): Store<StateType, ActionType>;
+  /**
+   * Creates a "pre-typed" version of {@linkcode useStore useStore}
+   * where the type of the Redux `store` is predefined.
+   *
+   * This allows you to set the `store` type once, eliminating the need to
+   * specify it with every {@linkcode useStore useStore} call.
+   *
+   * @returns A pre-typed `useStore` with the store type already defined.
+   *
+   * @example
+   * ```ts
+   * export const useAppStore = useStore.withTypes<AppStore>()
+   * ```
+   *
+   * @template OverrideStoreType - The specific type of the Redux store that gets returned.
+   *
+   * @since 9.1.0
+   */
+  withTypes: <OverrideStoreType extends StoreType>() => UseStore<OverrideStoreType>;
 }
 /**
  * Hook factory, which creates a `useStore` hook bound to a given context.
@@ -616,13 +654,13 @@ declare function createStoreHook<StateType = unknown, ActionType extends Action 
  * }
  */
 declare const useStore: UseStore<Store<unknown, Action, unknown>>;
-
+//#endregion
+//#region src/exports.d.ts
 /**
  * @deprecated As of React 18, batching is enabled by default for ReactDOM and React Native.
  * This is now a no-op that immediately runs the callback.
  */
 declare const batch: typeof defaultNoopBatch;
-declare const Provider: typeof SignalProvider;
-declare const useSelector: UseSignalSelector<unknown>;
-
-export { type AnyIfEmpty, type Connect, type ConnectProps, type ConnectPropsMaybeWithoutContext, type ConnectedComponent, type ConnectedProps, type DispatchProp, type DistributiveOmit, type EqualityFn, type ExtendedEqualityFn, type FixTypeLater, type GetLibraryManagedProps, type GetProps, type HandleThunkActionCreator, type InferThunkActionCreatorType, type InferableComponentEnhancer, type InferableComponentEnhancerWithProps, type MapDispatchToProps, type MapDispatchToPropsFactory, type MapDispatchToPropsFunction, type MapDispatchToPropsNonObject, type MapDispatchToPropsParam, type MapStateToProps, type MapStateToPropsFactory, type MapStateToPropsParam, type Mapped, type Matching, type MergeProps, type NoInfer$1 as NoInfer, Provider, type ProviderProps, ReactReduxContext, type ReactReduxContextValue, type ResolveThunks, type Selector, type SelectorFactory, type Shared, SignalProvider, type Subscription, type TypedUseSelectorHook, type UseDispatch, type UseSelector, type UseStore, batch, connect, createDispatchHook, createSelectorHook, createStoreHook, legacy_connect, shallowEqual, unwrap, useDispatch, useSelector, useSignalSelector, useStore };
+//#endregion
+export { AnyIfEmpty, type Connect, type ConnectProps, ConnectPropsMaybeWithoutContext, ConnectedComponent, type ConnectedProps, DispatchProp, DistributiveOmit, EqualityFn, ExtendedEqualityFn, FixTypeLater, GetLibraryManagedProps, GetProps, HandleThunkActionCreator, InferThunkActionCreatorType, InferableComponentEnhancer, InferableComponentEnhancerWithProps, type MapDispatchToProps, type MapDispatchToPropsFactory, type MapDispatchToPropsFunction, type MapDispatchToPropsNonObject, type MapDispatchToPropsParam, type MapStateToProps, type MapStateToPropsFactory, type MapStateToPropsParam, Mapped, Matching, type MergeProps, Provider, type ProviderProps, ReactReduxContext, type ReactReduxContextValue, ResolveThunks, type Selector, type SelectorFactory, Shared, SignalProvider, type SignalProviderProps, type Subscription, TypedUseSelectorHook, type UseDispatch, type UseSelector, type UseSignalSelector, type UseStore, batch, connect, createDispatchHook, createSelectorHook, createSignalSelectorHook, createStoreHook, legacy_connect, shallowEqual, unwrap, useDispatch, useSelector, useSignalSelector, useStore };
+//# sourceMappingURL=react-redux.d.ts.map

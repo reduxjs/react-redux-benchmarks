@@ -161,6 +161,11 @@ export function transformSignalSelector(code: string): string {
   // Older builds return it directly: `return result`.
   const untrackReturnStmt = root.find({
     rule: {
+      pattern: "return untrackResult(result, $$$REST)",
+      inside: insideComputed,
+    },
+  }) ?? root.find({
+    rule: {
       pattern: "return untrackResult(result)",
       inside: insideComputed,
     },
@@ -197,10 +202,14 @@ export function transformSignalSelector(code: string): string {
   if (untrackReturnStmt) {
     // Hoist the untrack call so its cost lands inside the measured window.
     const range = untrackReturnStmt.range();
+    const untrackCall = untrackReturnStmt
+      .text()
+      .replace(/^return\s+/, "")
+      .replace(/;\s*$/, "");
     splices.push({
       offset: range.start.index,
       deleteCount: range.end.index - range.start.index,
-      insert: `const __untracked = untrackResult(result); ${accum} return __untracked`,
+      insert: `const __untracked = ${untrackCall}; ${accum} return __untracked;`,
     });
   } else {
     const range = plainReturnStmt!.range();

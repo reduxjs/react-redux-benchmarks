@@ -2731,7 +2731,6 @@ snapshots:
   react-redux@file:.yalc/react-redux(@types/react@19.2.15)(react@19.2.6)(redux@5.0.1):
     dependencies:
       '@types/use-sync-external-store': 0.0.6
-      alien-signals: 3.2.1
       react: 19.2.6
       use-sync-external-store: 1.6.0(react@19.2.6)
     optionalDependencies:

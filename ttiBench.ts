@@ -31,7 +31,7 @@ import fs from 'fs'
 import playwright from 'playwright'
 import glob from 'glob'
 import Table from 'cli-table2'
-import yargs from 'yargs/yargs'
+import yargs from 'yargs'
 
 import { runServer } from './utils/server'
 

@@ -1,8 +1,11 @@
-import { encodePathSegment } from './arrayKeys'
-import type { ArrayMeta } from './arrayKeys'
-import { createSegmentIndex } from './coarseSegments'
-import type { SegmentIndex } from './coarseSegments'
-import type { LeafObjectTracker, ProxyCache } from './trackingProxy'
+import { encodePathSegment, findKeyField } from './arrayKeys'
+import { counters, initCounters } from './counters'
+import { createSegmentIndex } from './segmentIndex'
+import type { SegmentIndex } from './segmentIndex'
+import { isObjectOrArray } from './objects'
+import { defaultSweepPolicy } from './sweepPolicy'
+import type { SweepPolicyFactory } from './sweepPolicy'
+import type { LeafObjectTracker } from './trackingProxy'
 import type { PathKey, ReactiveSignal, SignalEngine } from './types'
 
 /**
@@ -19,13 +22,91 @@ export interface RegistryStats {
   prefixCounts: number
   prefixOnlyPaths: number
   childIndex: number
-  arrayMetas: number
-  columnsByArray: number
-  structuresByArray: number
+  arrays: number
+  columns: number
+  structures: number
   segmentSubs: number
 }
 
-export interface PathSignalRegistry {
+/** A cached child proxy with the path it records reads under and the last
+ *  evaluation epoch that used it. */
+export interface CachedProxy {
+  proxy: object
+  path: string
+  epoch: number
+}
+
+export interface EvaluationState {
+  /** Leaf tracker of the selector evaluation running right now, or null
+   *  between evaluations. Proxies read it at trap time instead of closing
+   *  over a tracker, so cached proxies record into the active evaluation,
+   *  and reads through a proxy kept past its evaluation record nothing. */
+  tracker: LeafObjectTracker | null
+
+  /** Incremented each time a root tracking proxy is created, i.e. once
+   *  per selector evaluation. Proxies use it to scope their last-read
+   *  memo to the current evaluation. */
+  epoch: number
+
+  /**
+   * Tracking proxies keyed by target identity, reused across evaluations.
+   * Immer's structural sharing keeps unchanged subtrees at the same
+   * reference across snapshots, so their proxies can be reused.
+   *
+   * A target found at a different path than its cached proxy gets a new
+   * proxy, unless the cached one was already used in the current
+   * evaluation. So an object aliased at two paths within one evaluation
+   * (e.g. `state.selected = state.items[0]`) keeps one proxy, created for
+   * whichever path was read first, and child reads through the second path
+   * register signals under the first path. Per-path proxies would fix that
+   * attribution but break identity comparison (`state.selected ===
+   * state.items[0]` must hold, and two proxies are never `===`). The alias
+   * path itself still gets a version-signal dependency via the leaf-object
+   * tracker, so replacing the aliased object re-runs the selector.
+   */
+  proxyCache: WeakMap<object, CachedProxy>
+
+  /** Encoded path keys for top-level state properties. Root proxies are
+   *  created fresh per evaluation, so they share this instead of each
+   *  building its own. */
+  rootPathKeyCache: Map<string, string>
+}
+
+/** Bookkeeping for one array path. Exists while any of its fields is
+ *  set; flush and prune drop the whole record with the path. */
+export interface ArrayRecord {
+  /** Property that identifies elements, once detected. */
+  keyField?: string
+  /** Column signal path → raw element property it watches. */
+  columns?: Map<string, string>
+  /** Structure signal path → the change kind it watches. */
+  structures?: Map<string, StructureKind>
+}
+
+/** Inspection helpers for tests and debugging. Attached only when
+ *  `process.env.NODE_ENV !== 'production'`, so production builds drop
+ *  them; source code must not call them. */
+export interface RegistryDebug {
+  /** Number of active signals. */
+  size(): number
+
+  /** Check if a signal exists for a path (without creating one). */
+  has(pathKey: PathKey): boolean
+
+  /** All registered signal paths, sorted. */
+  debugPaths(): string[]
+
+  /** Entry counts for every internal structure, after sweeping every path
+   *  the sweep policy is holding. */
+  debugStats(): RegistryStats
+
+  /** Entry counts without sweeping held paths, plus how many records the
+   *  sweep policy keeps. Shows what the registry holds between dispatches,
+   *  so tests can check that held paths go under the policy's own rules. */
+  debugStatsWithoutSweep(): RegistryStats & { sweepRecords: number }
+}
+
+export interface PathSignalRegistry extends RegistryDebug {
   /** Get or create a signal for a path. Object/array values use version counters. */
   getOrCreate(pathKey: PathKey, currentValue: unknown): ReactiveSignal<unknown>
 
@@ -67,58 +148,46 @@ export interface PathSignalRegistry {
    *  evict the live replacement. */
   release(pathKey: PathKey, node: ReactiveSignal<unknown>): void
 
-  /** Number of active signals. */
-  size(): number
-
-  /** Check if a signal exists for a path (without creating one). */
-  has(pathKey: PathKey): boolean
+  /** Called once per dispatch before the diff. Removes leftover
+   *  bookkeeping under released paths that the sweep policy says are
+   *  due. */
+  startReconcile(): void
 
   /** Check if any tracked signal exists at or below this path prefix. */
   hasPrefix(prefix: string): boolean
-
-  /** Return all registered signal paths (for testing/debugging). */
-  debugPaths(): string[]
-
-  /** Entry counts for every internal structure (for testing/debugging). */
-  debugStats(): RegistryStats
 
   /** Coarse tier: inverted index of top-level state keys → deferred
    *  subscribers. Driven by SignalProvider with the changed root keys
    *  reconcileState reports each dispatch. */
   segmentIndex: SegmentIndex
 
-  /** Proxy cache for reusing proxies across evaluations (keyed by object identity). */
-  proxyCache: ProxyCache
+  /** State the tracking proxies share across selector evaluations. */
+  evaluation: EvaluationState
 
-  /** Holder for the leaf tracker of the evaluation currently running.
-   *  Proxies read this at trap time instead of closing over a tracker,
-   *  so cached proxies record into whichever evaluation is active. */
-  leafTrackerHolder: { current: LeafObjectTracker | undefined }
+  /** Key field for the array at `arrayPath`. Detected from `sample` (an
+   *  element) and stored on first success; later calls return the stored
+   *  field without looking at `sample`. */
+  keyFieldFor(arrayPath: string, sample: unknown): string | undefined
 
-  /** Get array metadata for identity-based tracking at a given path. */
-  getArrayMeta(arrayPath: string): ArrayMeta | undefined
-
-  /** Set/update array metadata for identity-based tracking. */
-  setArrayMeta(arrayPath: string, meta: ArrayMeta): void
+  /** The array's record, if it has a key field or tracked signals. */
+  getArrayRecord(arrayPath: string): ArrayRecord | undefined
 
   /** Register a column signal for an array: a dependency on property `prop`
    *  of ANY element of the array at `arrayPath`. Fired by diff when any
    *  element's value for that property changes (or membership changes). */
   trackColumn(arrayPath: string, prop: string): ReactiveSignal<unknown>
 
-  /** Get the set of tracked column properties for an array path. */
-  getTrackedColumns(arrayPath: string): Set<string> | undefined
-
-  /** Fire the column signal for (arrayPath, prop), if one exists. */
-  bumpColumn(arrayPath: string, prop: string): void
+  /** Fire the column signal at `columnPath` (a key of
+   *  `ArrayRecord.columns`), if it still exists. */
+  bumpColumn(columnPath: string): void
 
   /** Register a structural signal for an array: a dependency on a specific
    *  kind of membership/order change (append, insertOrReorder, remove).
    *  Fired selectively by diff based on how the array actually changed. */
-  trackStructure(arrayPath: string, kind: StructureKind): ReactiveSignal<unknown>
-
-  /** Get the set of tracked structure kinds for an array path. */
-  getTrackedStructures(arrayPath: string): Set<StructureKind> | undefined
+  trackStructure(
+    arrayPath: string,
+    kind: StructureKind,
+  ): ReactiveSignal<unknown>
 
   /** Fire the structural signal for (arrayPath, kind), if one exists. */
   bumpStructure(arrayPath: string, kind: StructureKind): void
@@ -134,9 +203,8 @@ export interface PathSignalRegistry {
  */
 function buildColumnPath(arrayPath: string, prop: string): string {
   // prop comes from user state (a scanned element property name), so it
-  // is encoded like any other path segment. Both trackColumn (proxy
-  // side) and bumpColumn (diff side) route through here, so the two
-  // sides always agree.
+  // is encoded like any other path segment. The diff side bumps the path
+  // stored in the array record, so it never re-encodes.
   return arrayPath + '.{*}.' + encodePathSegment(prop)
 }
 
@@ -151,16 +219,20 @@ function buildStructurePath(arrayPath: string, kind: StructureKind): string {
   return arrayPath + '.@@' + kind
 }
 
-function isObjectOrArray(v: unknown): v is object {
-  return v !== null && typeof v === 'object'
+// Object/array/column/structure signals hold version counters, not
+// values. Bump forces every subscribed computed to re-evaluate. The
+// non-number fallback resets a signal whose last value was a PRUNED
+// sentinel or a real leaf value before the path's shape changed.
+function bumpVersion(sig: ReactiveSignal<unknown>): void {
+  const current = sig.get()
+  sig.set(typeof current === 'number' ? current + 1 : 0)
 }
 
 // Unique value written into a signal as it is pruned, guaranteed to be
 // `!==` its current value so the signal always fires. Setting the same
-// primitive back (the old behavior) silently no-ops for strings/booleans
-// under alien-signals' `!==` equality, leaving dependent computeds
-// permanently stale after an entity removal.
-const PRUNED = Symbol('pruned')
+// primitive back would no-op under the signal's `!==` equality, leaving
+// dependent computeds permanently stale after an entity removal.
+const PRUNED = /* @__PURE__ */ Symbol('pruned')
 
 // Increment prefix counters for all ancestor paths of a given pathKey.
 // e.g., "a.b.c" increments counters for "a.b.c", "a.b", "a"
@@ -198,9 +270,25 @@ function decrementPrefixes(
   }
 }
 
+export interface PathSignalRegistryOptions {
+  /** Decides when prefix-only paths under a released path are removed. */
+  sweepPolicy?: SweepPolicyFactory
+  /** Clock passed to the sweep policy, in milliseconds. Read once per dispatch. */
+  now?: () => number
+}
+
 export function createPathSignalRegistry(
   engine: SignalEngine,
+  {
+    sweepPolicy = defaultSweepPolicy,
+    now = Date.now,
+  }: PathSignalRegistryOptions = {},
 ): PathSignalRegistry {
+  initCounters()
+  const policy = sweepPolicy()
+  // Captured in `startReconcile` so the hot registration paths never
+  // read the clock.
+  let time = now()
   const signals = new Map<PathKey, ReactiveSignal<unknown>>()
   // Prefix counter map: for each path prefix, how many tracked signals
   // exist at or below that prefix. Enables O(1) hasPrefix lookups.
@@ -212,23 +300,47 @@ export function createPathSignalRegistry(
   // Parent→children index: maps each path to its direct children.
   // Enables O(subtree) prune instead of O(total signals) linear scan.
   const childIndex = new Map<string, Set<string>>()
-  // Proxy cache: keyed by target object identity.
-  // Reuses proxies for unchanged Immer subtrees across state snapshots.
-  const proxyWeakMap: ProxyCache = new WeakMap()
-  // Per-array metadata for identity-based tracking.
-  // Maps array path → ArrayMeta (keyField + entityMap).
-  const arrayMetas = new Map<string, ArrayMeta>()
-  // Tracked column properties per array path.
-  // Lets diffArray know which element properties to shallow-compare.
-  const columnsByArray = new Map<string, Set<string>>()
-  // Tracked structural change kinds per array path.
-  // Lets diffArray know whether structural classification is needed.
-  const structuresByArray = new Map<string, Set<StructureKind>>()
+  // Per-array key field and tracked column/structure signals. diffArray
+  // reads these to pick identity or index diffing and to decide which
+  // element properties to shallow-compare.
+  const arrays = new Map<string, ArrayRecord>()
 
-  // Register a path in the parent→children index.
-  // Only links to immediate parent: "a.b.c" → childIndex["a.b"].add("a.b.c")
-  // Ancestors are already linked by their own registrations:
-  // when "a.b" was registered, childIndex["a"].add("a.b") was called.
+  // Drop a column or structure signal's entry from its array's record.
+  // Column paths are `<array>.{*}.<prop>`, structure paths are
+  // `<array>.@@<kind>`; any other path misses both lookups.
+  function forgetArraySignal(pathKey: string): void {
+    const dot = pathKey.lastIndexOf('.')
+    if (dot === -1) return
+    let arrayPath = pathKey.substring(0, dot)
+    const isColumn = arrayPath.endsWith('.{*}')
+    if (isColumn) arrayPath = arrayPath.substring(0, arrayPath.length - 4)
+    const rec = arrays.get(arrayPath)
+    if (rec === undefined) return
+    if (isColumn) {
+      if (rec.columns?.delete(pathKey) && rec.columns.size === 0) {
+        rec.columns = undefined
+      }
+    } else if (rec.structures?.delete(pathKey) && rec.structures.size === 0) {
+      rec.structures = undefined
+    }
+    if (!rec.keyField && !rec.columns && !rec.structures) {
+      arrays.delete(arrayPath)
+    }
+  }
+
+  function recordFor(arrayPath: string): ArrayRecord {
+    let rec = arrays.get(arrayPath)
+    if (rec === undefined) {
+      rec = {}
+      arrays.set(arrayPath, rec)
+    }
+    return rec
+  }
+
+  // Register a path in the parent→children index: "a.b.c" →
+  // childIndex["a.b"].add("a.b.c"). A parent that gets its first child is
+  // linked to its own parent too, so every registered path stays reachable
+  // from its root segment even after a prefix-only ancestor was swept.
   function addToChildIndex(pathKey: string): void {
     const idx = pathKey.lastIndexOf('.')
     if (idx === -1) return // root-level path, no parent
@@ -237,6 +349,7 @@ export function createPathSignalRegistry(
     if (!children) {
       children = new Set()
       childIndex.set(parent, children)
+      addToChildIndex(parent)
     }
     children.add(pathKey)
   }
@@ -255,6 +368,24 @@ export function createPathSignalRegistry(
     }
   }
 
+  // Remove the ancestors of a pruned path that are left with no signal and
+  // no children. `flushReleases` only visits ancestors of released signals,
+  // so nothing else would remove them once the subtree below is gone.
+  function dropEmptyAncestors(pathKey: string): void {
+    let idx = pathKey.lastIndexOf('.')
+    while (idx !== -1) {
+      const parent = pathKey.substring(0, idx)
+      if (signals.has(parent) || childIndex.has(parent)) return
+      if (prefixOnlyPaths.delete(parent))
+        decrementPrefixes(prefixCounts, parent)
+      arrays.delete(parent)
+      detachFromParent(parent)
+      policy.forget(parent)
+      pathKey = parent
+      idx = parent.lastIndexOf('.')
+    }
+  }
+
   // Paths whose signal has been released but whose prefix accounting and
   // structural unlinking have not been applied yet. Draining is deferred
   // so that a subtree unmounting - which fires one `release` per node -
@@ -270,48 +401,53 @@ export function createPathSignalRegistry(
   }
 
   /**
-   * Apply the prefix accounting and structural unlinking owed by every
-   * released path, in one pass.
-   *
-   * Doing this per-release is quadratic in two separate ways. A list of
-   * 100 items unmounting under `todos` walks `todos` and the root 100
-   * times over, and each dead prefix-only ancestor found on the way up
-   * kicks off its own full ancestor walk to decrement counts. Both
-   * collapse if the released paths are processed together.
-   *
-   * The pass works deepest-first over every path touched. Each path
-   * carries a count of how many decrements it is owed, merged from all
-   * of its released descendants, and passes that total to its parent
-   * once applied. Depth ordering guarantees a path is only reached
-   * after every one of its children has contributed, so each unique
-   * ancestor is visited exactly once regardless of how many releases
-   * pointed at it.
-   *
-   * Two kinds of ancestor get structurally removed here. Prefix-only
-   * paths, registered by `ensurePrefix`, never get a signal, so
-   * `unwatched` can never fire for them; without this they would keep
-   * `hasPrefix` true forever and the diff would keep descending into an
-   * empty subtree, which is the exact cost this whole mechanism exists
-   * to remove. A prefix-only path contributes 1 to its own count plus 1
-   * per signal at or below it, so a remaining count of 1 or less means
-   * only that self-registration is left and the path is dead; clearing
-   * it adds one more decrement to everything above. Link-only paths are
-   * ones whose own signal was released while descendants were still
-   * alive, so the release deliberately left them attached; once the
-   * last child goes they can finally be unlinked.
-   *
-   * A path still holding children, or still holding a live signal, is
-   * left alone. No early exit is needed for that: a live path keeps its
-   * entry in its parent's child set, so every ancestor above it fails
-   * the `childIndex.has` test on its own.
-   *
-   * Touches only `prefixCounts`, `prefixOnlyPaths` and `childIndex` -
-   * never a signal - so it is safe to run from anywhere, including
-   * mid-`unlink`.
-   *
-   * @returns Nothing.
+   * Remove every path under and including `path` that has no signal at or
+   * below it. Returns how many prefix-only registrations were removed,
+   * which is the prefix-count decrement owed by each ancestor of `path`.
    */
-  function flushReleases(): void {
+  function sweepSignalless(path: string): number {
+    let removed = 0
+    const children = childIndex.get(path)
+    if (children !== undefined) {
+      for (const child of Array.from(children)) {
+        removed += sweepSignalless(child)
+      }
+    }
+    if (signals.has(path) || childIndex.has(path)) {
+      if (removed !== 0) {
+        const current = prefixCounts.get(path)
+        if (current !== undefined) {
+          if (current <= removed) prefixCounts.delete(path)
+          else prefixCounts.set(path, current - removed)
+        }
+      }
+      return removed
+    }
+    if (prefixOnlyPaths.delete(path)) removed++
+    prefixCounts.delete(path)
+    detachFromParent(path)
+    arrays.delete(path)
+    policy.forget(path)
+    return removed
+  }
+
+  /**
+   * Apply the prefix decrements and child-index unlinking owed by every
+   * released path in one deepest-first pass, so a subtree unmounting
+   * visits each shared ancestor once instead of once per release. Each
+   * path's owed count is the sum from its released descendants and is
+   * passed up to its parent after it is applied.
+   *
+   * Childless paths are removed along the way: prefix-only paths (from
+   * `ensurePrefix`, which never get a signal and so never get released)
+   * once only their own registration is left, and paths whose signal is
+   * gone. Never touches a signal, so it is safe to run mid-`unlink`.
+   *
+   * A released path left with children and no signal is handed to the
+   * sweep policy. Paths in `sweep` lose every signal-less descendant
+   * first.
+   */
+  function flushReleases(sweep?: ReadonlySet<string>): void {
     // How many prefix-count decrements each touched path still owes.
     const owed = new Map<string, number>()
     // Touched paths bucketed by depth, so the pass can go deepest-first
@@ -332,6 +468,8 @@ export function createPathSignalRegistry(
     }
 
     for (const path of pendingReleases) addOwed(path, 1)
+    if (sweep !== undefined) for (const path of sweep) addOwed(path, 0)
+    const released = new Set(pendingReleases)
     // Cleared up front: the pass only reads `signals`, and a released
     // path was removed from it synchronously.
     pendingReleases.clear()
@@ -344,10 +482,23 @@ export function createPathSignalRegistry(
       for (const path of bucket) {
         let count = owed.get(path)!
 
+        if (sweep?.has(path)) {
+          const children = childIndex.get(path)
+          if (children !== undefined) {
+            for (const child of Array.from(children)) {
+              count += sweepSignalless(child)
+            }
+          }
+        }
+
         const current = prefixCounts.get(path)
         if (current !== undefined) {
           if (current <= count) prefixCounts.delete(path)
           else prefixCounts.set(path, current - count)
+        }
+
+        if (released.has(path) && !signals.has(path) && childIndex.has(path)) {
+          policy.released(path, prefixCounts.get(path) ?? 0, time)
         }
 
         if (!childIndex.has(path)) {
@@ -356,14 +507,19 @@ export function createPathSignalRegistry(
               prefixOnlyPaths.delete(path)
               prefixCounts.delete(path)
               detachFromParent(path)
+              arrays.delete(path)
+              policy.forget(path)
               count += 1
             }
           } else if (!signals.has(path)) {
             // Either a path just released, or a link-only node whose
             // last child has now gone. A path resurrected by
             // `getOrCreate` before this flush ran is live again and
-            // correctly falls through untouched.
+            // correctly falls through untouched. Nothing is tracked at
+            // or below it any more, so its array record goes too.
             detachFromParent(path)
+            arrays.delete(path)
+            policy.forget(path)
           }
         }
 
@@ -373,8 +529,30 @@ export function createPathSignalRegistry(
     }
   }
 
-  const registry: PathSignalRegistry = {
-    getOrCreate(pathKey: PathKey, currentValue: unknown): ReactiveSignal<unknown> {
+  // Sweeps the signal-less paths under each of `paths` that has no signal
+  // of its own. A prefix-only path can be due here too, from being held
+  // again in `ensurePrefix`. Removing a subtree with no signal in it never
+  // hides a signal from `diff`, so this is safe while readers traverse it.
+  function sweep(paths: readonly string[]): void {
+    if (paths.length === 0) return
+    const stale = new Set<string>()
+    for (const path of paths) {
+      if (!signals.has(path)) stale.add(path)
+    }
+    if (stale.size !== 0) flushReleases(stale)
+  }
+
+  const registry: Omit<PathSignalRegistry, keyof RegistryDebug> = {
+    startReconcile(): void {
+      time = now()
+      if (pendingReleases.size !== 0) flushReleases()
+      sweep(policy.tick(time))
+    },
+
+    getOrCreate(
+      pathKey: PathKey,
+      currentValue: unknown,
+    ): ReactiveSignal<unknown> {
       let sig = signals.get(pathKey)
       if (!sig) {
         if (pendingReleases.size !== 0) flushReleases()
@@ -382,6 +560,7 @@ export function createPathSignalRegistry(
         // Passing the registry as owner is what makes the signal call
         // back into `release` when its last subscriber goes away.
         sig = engine.signal(initialValue, registry, pathKey)
+        if (counters !== null) counters.signalsCreated++
         signals.set(pathKey, sig)
         addToChildIndex(pathKey)
         // If ensurePrefix was called first, prefixes are already counted
@@ -389,6 +568,7 @@ export function createPathSignalRegistry(
           prefixOnlyPaths.delete(pathKey)
         } else {
           incrementPrefixes(prefixCounts, pathKey)
+          policy.read(pathKey, time)
         }
       }
       return sig
@@ -400,9 +580,17 @@ export function createPathSignalRegistry(
       // Flush only removes entries from these structures, so the checks
       // above cannot flip from false to true across it.
       if (pendingReleases.size !== 0) flushReleases()
+      const hadChildren = childIndex.has(pathKey)
       prefixOnlyPaths.add(pathKey)
       addToChildIndex(pathKey)
       incrementPrefixes(prefixCounts, pathKey)
+      policy.read(pathKey, time)
+      // A prefix-only path is never released, so whatever a previous
+      // reader left under it would otherwise stay forever. Hold it again
+      // so the policy still sweeps the leftovers.
+      if (hadChildren) {
+        policy.released(pathKey, prefixCounts.get(pathKey) ?? 0, time)
+      }
     },
 
     update(pathKey: PathKey, newValue: unknown): void {
@@ -410,8 +598,7 @@ export function createPathSignalRegistry(
       if (!sig) return
 
       if (isObjectOrArray(newValue)) {
-        const current = sig.get()
-        sig.set(typeof current === 'number' ? current + 1 : 0)
+        bumpVersion(sig)
       } else {
         sig.set(newValue)
       }
@@ -424,10 +611,8 @@ export function createPathSignalRegistry(
       const stack: string[] = [pathKey]
       while (stack.length > 0) {
         const key = stack.pop()!
-        // Drop column/structure/identity tracking for any array at or below the pruned path
-        columnsByArray.delete(key)
-        structuresByArray.delete(key)
-        arrayMetas.delete(key)
+        arrays.delete(key)
+        policy.forget(key)
         // Push children onto stack before deleting
         const children = childIndex.get(key)
         if (children) {
@@ -448,24 +633,16 @@ export function createPathSignalRegistry(
           // selector against real state.
           sig.set(PRUNED)
           signals.delete(key)
+          if (counters !== null) counters.signalsReleased++
+          if (arrays.size !== 0) forgetArraySignal(key)
           decrementPrefixes(prefixCounts, key)
         } else if (prefixOnlyPaths.has(key)) {
           prefixOnlyPaths.delete(key)
           decrementPrefixes(prefixCounts, key)
         }
       }
-      // Remove this path from its parent's child set
-      const dotIdx = pathKey.lastIndexOf('.')
-      if (dotIdx !== -1) {
-        const parent = pathKey.substring(0, dotIdx)
-        const parentChildren = childIndex.get(parent)
-        if (parentChildren) {
-          parentChildren.delete(pathKey)
-          if (parentChildren.size === 0) {
-            childIndex.delete(parent)
-          }
-        }
-      }
+      detachFromParent(pathKey)
+      dropEmptyAncestors(pathKey)
     },
 
     release(pathKey: PathKey, node: ReactiveSignal<unknown>): void {
@@ -474,43 +651,11 @@ export function createPathSignalRegistry(
       if (signals.get(pathKey) !== node) return
 
       signals.delete(pathKey)
-      columnsByArray.delete(pathKey)
-      structuresByArray.delete(pathKey)
-      arrayMetas.delete(pathKey)
+      if (counters !== null) counters.signalsReleased++
 
-      // A column signal lives at `<arrayPath>.{*}.<prop>`, so releasing
-      // it has to drop `prop` from the array's tracked column set as
-      // well, or diffArray keeps shallow-comparing a column nobody
-      // reads. Same shape of problem for structure signals.
-      const columnMark = pathKey.lastIndexOf('.{*}.')
-      if (columnMark !== -1) {
-        const arrayPath = pathKey.substring(0, columnMark)
-        const cols = columnsByArray.get(arrayPath)
-        if (cols !== undefined) {
-          // The set holds raw props while the path holds encoded ones,
-          // and there is no decoder. Encoding each candidate is fine —
-          // a tracked column set is a handful of entries, and encoding
-          // returns the input unchanged for the common case.
-          const encodedProp = pathKey.substring(columnMark + 5)
-          for (const prop of cols) {
-            if (encodePathSegment(prop) === encodedProp) {
-              cols.delete(prop)
-              break
-            }
-          }
-          if (cols.size === 0) columnsByArray.delete(arrayPath)
-        }
-      } else {
-        const structureMark = pathKey.lastIndexOf('.@@')
-        if (structureMark !== -1) {
-          const arrayPath = pathKey.substring(0, structureMark)
-          const kinds = structuresByArray.get(arrayPath)
-          if (kinds !== undefined) {
-            kinds.delete(pathKey.substring(structureMark + 3) as StructureKind)
-            if (kinds.size === 0) structuresByArray.delete(arrayPath)
-          }
-        }
-      }
+      // Otherwise diffArray keeps shallow-comparing a column, or
+      // classifying changes for a structure kind, that nobody reads.
+      if (arrays.size !== 0) forgetArraySignal(pathKey)
 
       // Prefix accounting and structural unlinking are deferred to the
       // next `flushReleases`, which merges this path's ancestor walk
@@ -532,99 +677,113 @@ export function createPathSignalRegistry(
       }
     },
 
-    size(): number {
-      return signals.size
-    },
-
-    has(pathKey: PathKey): boolean {
-      return signals.has(pathKey)
-    },
-
     hasPrefix(prefix: string): boolean {
       if (pendingReleases.size !== 0) flushReleases()
       return (prefixCounts.get(prefix) || 0) > 0
     },
 
-    debugPaths(): string[] {
-      return Array.from(signals.keys()).sort()
-    },
-
-    debugStats(): RegistryStats {
-      if (pendingReleases.size !== 0) flushReleases()
-      return {
-        signals: signals.size,
-        prefixCounts: prefixCounts.size,
-        prefixOnlyPaths: prefixOnlyPaths.size,
-        childIndex: childIndex.size,
-        arrayMetas: arrayMetas.size,
-        columnsByArray: columnsByArray.size,
-        structuresByArray: structuresByArray.size,
-        segmentSubs: registry.segmentIndex.size(),
-      }
-    },
-
     segmentIndex: createSegmentIndex(),
 
-    proxyCache: proxyWeakMap,
-
-    leafTrackerHolder: { current: undefined },
-
-    getArrayMeta(arrayPath: string): ArrayMeta | undefined {
-      return arrayMetas.get(arrayPath)
+    evaluation: {
+      tracker: null,
+      epoch: 0,
+      proxyCache: new WeakMap(),
+      rootPathKeyCache: new Map(),
     },
 
-    setArrayMeta(arrayPath: string, meta: ArrayMeta): void {
-      arrayMetas.set(arrayPath, meta)
+    keyFieldFor(arrayPath: string, sample: unknown): string | undefined {
+      // A queued release can still remove this array's record. Storing
+      // the key field on that record would lose it once the release
+      // is applied, and diffArray would fall back to index paths.
+      if (pendingReleases.size !== 0) flushReleases()
+      const rec = arrays.get(arrayPath)
+      if (rec?.keyField !== undefined) return rec.keyField
+      const keyField = findKeyField(sample)
+      if (keyField !== undefined) {
+        if (rec !== undefined) rec.keyField = keyField
+        else arrays.set(arrayPath, { keyField })
+      }
+      return keyField
+    },
+
+    getArrayRecord(arrayPath: string): ArrayRecord | undefined {
+      return arrays.get(arrayPath)
     },
 
     trackColumn(arrayPath: string, prop: string): ReactiveSignal<unknown> {
-      let cols = columnsByArray.get(arrayPath)
-      if (!cols) {
-        cols = new Set()
-        columnsByArray.set(arrayPath, cols)
-      }
-      cols.add(prop)
       // Register the intermediate `{*}` segment so prune(arrayPath)
       // reaches column signals through the child index.
       registry.ensurePrefix(arrayPath + '.{*}')
-      return registry.getOrCreate(buildColumnPath(arrayPath, prop), 0)
+      const columnPath = buildColumnPath(arrayPath, prop)
+      const sig = registry.getOrCreate(columnPath, 0)
+      // After getOrCreate: its flush of pending releases can delete the
+      // record, and a record created before that would be lost.
+      const rec = recordFor(arrayPath)
+      ;(rec.columns ??= new Map()).set(columnPath, prop)
+      return sig
     },
 
-    getTrackedColumns(arrayPath: string): Set<string> | undefined {
-      return columnsByArray.get(arrayPath)
-    },
-
-    bumpColumn(arrayPath: string, prop: string): void {
-      const sig = signals.get(buildColumnPath(arrayPath, prop))
-      if (!sig) return
-      const current = sig.get()
-      sig.set(typeof current === 'number' ? current + 1 : 0)
+    bumpColumn(columnPath: string): void {
+      const sig = signals.get(columnPath)
+      if (sig) bumpVersion(sig)
     },
 
     trackStructure(
       arrayPath: string,
       kind: StructureKind,
     ): ReactiveSignal<unknown> {
-      let kinds = structuresByArray.get(arrayPath)
-      if (!kinds) {
-        kinds = new Set()
-        structuresByArray.set(arrayPath, kinds)
-      }
-      kinds.add(kind)
-      return registry.getOrCreate(buildStructurePath(arrayPath, kind), 0)
-    },
-
-    getTrackedStructures(arrayPath: string): Set<StructureKind> | undefined {
-      return structuresByArray.get(arrayPath)
+      const structurePath = buildStructurePath(arrayPath, kind)
+      const sig = registry.getOrCreate(structurePath, 0)
+      const rec = recordFor(arrayPath)
+      ;(rec.structures ??= new Map()).set(structurePath, kind)
+      return sig
     },
 
     bumpStructure(arrayPath: string, kind: StructureKind): void {
       const sig = signals.get(buildStructurePath(arrayPath, kind))
-      if (!sig) return
-      const current = sig.get()
-      sig.set(typeof current === 'number' ? current + 1 : 0)
+      if (sig) bumpVersion(sig)
     },
   }
 
-  return registry
+  if (process.env.NODE_ENV !== 'production') {
+    const countEntries = (): RegistryStats => {
+      // Pending releases are deferred bookkeeping that any registry read
+      // applies first, not a sweep decision.
+      if (pendingReleases.size !== 0) flushReleases()
+      let columns = 0
+      let structures = 0
+      for (const rec of arrays.values()) {
+        columns += rec.columns?.size ?? 0
+        structures += rec.structures?.size ?? 0
+      }
+      return {
+        signals: signals.size,
+        prefixCounts: prefixCounts.size,
+        prefixOnlyPaths: prefixOnlyPaths.size,
+        childIndex: childIndex.size,
+        arrays: arrays.size,
+        columns,
+        structures,
+        segmentSubs: registry.segmentIndex.size(),
+      }
+    }
+    const debug: RegistryDebug = {
+      size: () => signals.size,
+      has: (pathKey) => signals.has(pathKey),
+      debugPaths: () => Array.from(signals.keys()).sort(),
+      debugStats() {
+        if (pendingReleases.size !== 0) flushReleases()
+        sweep(policy.drain())
+        return countEntries()
+      },
+      debugStatsWithoutSweep: () => ({
+        ...countEntries(),
+        sweepRecords: policy.size(),
+      }),
+    }
+    Object.assign(registry, debug)
+  }
+
+  // The debug helpers are absent in production; see RegistryDebug.
+  return registry as PathSignalRegistry
 }

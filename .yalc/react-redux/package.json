@@ -1,6 +1,6 @@
 {
   "name": "react-redux",
-  "version": "9.3.0",
+  "version": "9.4.0-alpha.2",
   "description": "Official React bindings for Redux",
   "keywords": [
     "react",
@@ -29,6 +29,11 @@
       "types": "./dist/react-redux.d.ts",
       "import": "./dist/react-redux.mjs",
       "default": "./dist/cjs/index.js"
+    },
+    "./signals": {
+      "types": "./dist/react-redux-signals.d.ts",
+      "import": "./dist/react-redux-signals.mjs",
+      "default": "./dist/cjs/signals.js"
     }
   },
   "sideEffects": false,
@@ -37,20 +42,18 @@
     "src"
   ],
   "scripts": {
-    "build": "yarn clean && tsup",
+    "build": "pnpm clean && tsdown && unrun scripts/stripSourcemapFileField.mts",
     "clean": "rimraf lib dist es coverage",
-    "api-types": "api-extractor run --local",
-    "format": "prettier --write \"{src,test}/**/*.{js,ts,tsx}\" \"docs/**/*.md\"",
-    "lint": "eslint src test",
-    "lint:fix": "eslint src test --fix",
-    "prepack": "yarn build",
-    "pretest": "yarn lint",
+    "format": "oxfmt \"{src,test}/**/*.{js,ts,tsx}\" \"docs/**/*.md\"",
+    "format:check": "oxfmt --check \"{src,test}/**/*.{js,ts,tsx}\" \"docs/**/*.md\"",
+    "lint": "oxlint src test",
+    "lint:fix": "oxlint src test --fix",
+    "prepack": "pnpm build",
     "test": "vitest --run --typecheck",
     "test:signals": "cross-env TEST_IMPL=signals vitest --run",
-    "test:both": "yarn test && yarn test:signals",
+    "test:both": "pnpm test && pnpm test:signals",
     "test:watch": "vitest --watch",
-    "type-tests": "tsc --noEmit -p tsconfig.test.json",
-    "coverage": "codecov"
+    "type-tests": "tsc --noEmit -p tsconfig.test.json"
   },
   "peerDependencies": {
     "@types/react": "^18.2.25 || ^19",
@@ -67,9 +70,8 @@
   },
   "dependencies": {
     "@types/use-sync-external-store": "^0.0.6",
-    "alien-signals": "^3.2.1",
     "use-sync-external-store": "^1.4.0"
   },
-  "packageManager": "yarn@4.4.1",
-  "yalcSig": "5f045e348ef57be6ff210f34ce7ab085"
+  "packageManager": "pnpm@11.23.0",
+  "yalcSig": "57f1d6c9231f6a1f046e9785d4d9edd3"
 }
