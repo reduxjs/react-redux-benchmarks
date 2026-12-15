@@ -35,6 +35,36 @@ Results land in `bench-results/<label>.json`. Without `--label` the label is gen
 
 The scenarios import plain `Provider` / `useSelector`. Any version key containing `signals` is bundled against the package's `exports['./signals']` entry, which re-exports the stock API with `Provider` and `useSelector` pointed at `SignalProvider` and `useSignalSelector`. No exports override is needed; the react-redux build must include the signals entry (9.4.0-alpha.0 or later).
 
+### Benchmarking `use(store)`
+
+Every scenario also has a port to React's experimental `use(store)` API ([react/react#38728](https://github.com/react/react/pull/38728)) in `src/scenarios/<name>/store/`. `pnpm build --use-store` adds three versions:
+
+- `use-store`: the port. Store updates are transitions.
+- `use-store-sync`: the same port with every update wrapped in `flushSync`, so it renders synchronously in the same task, like a react-redux dispatch.
+- `9.3.0-tuned`: react-redux 9.3.0 with the optimisations the ports use where react-redux can use them too: memoized or shared selectors, derived state kept in the store, props instead of per-row subscriptions. It builds `src/scenarios/<name>/tuned/index.tsx` where a scenario has one, and the stock scenario otherwise.
+
+In that build every version, react-redux included, uses the PR's React from `.react-builds/`, is compiled with React Compiler, and gets the same seeded `Math.random`, so only the state library differs. Without the flag the build is unchanged.
+
+```bash
+pnpm build --use-store
+bun scripts/run-rounds.ts bench-results/rounds 4 30 --versions 9.3.0,9.3.0-tuned,use-store,use-store-sync $(ls src/scenarios)
+bun scripts/store-report.ts bench-results/rounds 9.3.0                       # every version against stock
+bun scripts/store-report.ts bench-results/rounds 9.3.0-tuned use-store,use-store-sync
+```
+
+`run-rounds.ts` rotates the version order per round; use as many rounds as versions so each version runs in each position once.
+
+Compare per dispatch, not per run. `store-report.ts` reports CPU-profile JS+GC time (`profiledJs` in the JSON, the same total as `profile-diff.ts`) per dispatch and in total over the window, Task per dispatch, and the dispatch count. Dispatches are counted only inside the profiler window. `Blocked` covers different work in each version: the reducer and selectors for react-redux (its SyncLane render runs in a microtask after `dispatch` returns), the reducer and render for `use-store-sync`, and only the reducer for `use-store`.
+
+Two checks back the comparison:
+
+- `scripts/same-dom.ts` drives each version to the same dispatch counts and compares the `#root` HTML and form values. Run with `STEP=1` (not for the chat scenarios), which stubs the page's timers and steps them one at a time, so every version reaches exactly the same count.
+- `scripts/count-work.ts` counts commits and component renders per dispatch for each version.
+
+Porting rules are in `STORE-PORTING.md`. The compiler fixes, helpers and harness changes are in `STORE-FIXES.md`. `FAIRNESS.md` lists what a review of the comparison found and what was done about each finding.
+
+If Playwright's bundled browser isn't installed, `BENCH_CHROME_CHANNEL=chrome` uses the installed Chrome.
+
 ### Timing and background execution
 
 A full 30-second run is **31 scenarios × 2 versions ≈ 31 minutes**, plus build and page-load time, and each build arm adds another pass. `-l 10` (the default) is about 11 minutes. Use `-s` to run a subset.
@@ -188,6 +218,7 @@ For results that need more than one run pair:
 |------|-------------|
 | `bun scripts/run-rounds.ts <outDir> <rounds> <sec> [--versions a,b] <scenario[:sec]...>` | Runs each scenario and version for N rounds, alternating version order per round, and saves per-round JSON and `.cpuprofile` files |
 | `bun scripts/summarize.ts <dir> [version...]` | Averages `run-rounds` output per scenario and version, with ratios against the first version and per-switch cycle time for chat scenarios |
+| `bun scripts/store-report.ts <dir> [base] [target]` | Markdown table of `run-rounds` output for two versions, per dispatch, in `bench.ts report`'s `a → b (±%)` format |
 | `scripts/profile-round.sh <out-dir> <tag> <sha\|HEAD> <scenarios> [reps]` | One instrumented `bench.ts` run for a library commit, then a plain build and REPS profiled runs |
 | `bun scripts/profile-diff.ts --a f1.cpuprofile --b g1.cpuprofile` | Per-function self and inclusive time diff between two sets of profiles |
 | `bun scripts/inclusive.ts <fn1,fn2> <profile...>` | Inclusive time for named functions |
