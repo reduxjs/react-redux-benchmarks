@@ -80,3 +80,4 @@ bench-results/
 pprof*.pb.gz
 
 !.yalc/react-redux/dist/
+!.react-builds/babel-plugin-react-compiler/dist/
