@@ -3,13 +3,42 @@ import path from 'path'
 import fs from 'fs-extra'
 import glob from 'glob'
 import { instrumentationPlugin } from './plugins/instrumentationPlugin'
+import { reactCompilerPlugin, compilerStats } from './plugins/reactCompilerPlugin'
+
+// `--use-store` adds the `use-store` and `use-store-sync` arms: the use(store)
+// port of each scenario in src/scenarios/<name>/store/, built against the React from
+// react/react#38728 in .react-builds/. Every arm in that build, react-redux
+// included, then uses the same vendored React and runs through React
+// Compiler, so only the state library differs between arms. Without the flag
+// nothing changes: npm React, no compiler, no use-store arm.
+const useStore = process.argv.includes('--use-store')
+const useCompiler = useStore
+export const STORE_VERSION = 'use-store'
+// The same ports with every timed store update wrapped in flushSync, so it
+// renders synchronously in the same task like a react-redux dispatch instead
+// of as a transition. Separates what transitions contribute from the rest.
+export const STORE_SYNC_VERSION = 'use-store-sync'
+const STORE_VERSIONS = [STORE_VERSION, STORE_SYNC_VERSION]
+// react-redux 9.3.0 given the same optimisation budget as the store ports:
+// src/scenarios/<name>/tuned/index.tsx where a scenario has one (memoized or
+// shared selectors, derived state kept in the store, props instead of
+// per-row subscriptions), otherwise the stock scenario. See FAIRNESS.md.
+export const TUNED_VERSION = '9.3.0-tuned'
+const SEEDED_RANDOM =
+  'globalThis.__libRandom = (() => { let a = 0x2545f491; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })(); ' +
+  'Math.random = (() => { let a = 0x9e3779b9; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()'
+const reactBuildsDir = path.join(__dirname, '../.react-builds')
 
 const pkg = require(path.join(process.cwd(), 'package.json'))
 
 const enableInstrumentation = process.argv.includes('--instrument')
 // The profiling react-dom build logs every component render into the
 // performance timeline, which inflates script time for render-heavy versions.
-const useReactProfiling = !process.argv.includes('--no-react-profiling')
+// `--use-store` implies `--no-react-profiling`: with the profiling react-dom and
+// the CDP Performance domain, scenarios that re-render ~5000 components every
+// 13 ms stop responding within seconds, in both arms.
+const useReactProfiling =
+  !process.argv.includes('--no-react-profiling') && !useStore
 // Adds a `<signals version>-coarse` arm built from the same package, with a
 // global set before the app loads that keeps every signals hook on coarse
 // re-runs instead of promoting it to path signals.
@@ -86,9 +115,14 @@ for (const v of packageVersions.filter((v) => v.includes('signals'))) {
   }
 }
 
-const availableVersions = [...arms.keys()]
+const availableVersions = [
+  ...arms.keys(),
+  ...(useStore ? [TUNED_VERSION, ...STORE_VERSIONS] : []),
+]
 
-const outputDir = path.join(__dirname, '../dist')
+// BENCH_DIST lets parallel builds write to separate folders.
+const distName = process.env.BENCH_DIST || 'dist'
+const outputDir = path.join(__dirname, '..', distName)
 
 interface BuildOptions {
   scenarioName: string
@@ -98,10 +132,27 @@ interface BuildOptions {
 async function bundle(options: BuildOptions) {
   const { scenarioName, reactReduxVersion } = options
 
-  const outputFolder = path.join('dist', reactReduxVersion, scenarioName)
-  const entryPoint = path.join('src/scenarios', scenarioName, 'index.tsx')
+  const outputFolder = path.join(distName, reactReduxVersion, scenarioName)
+  const isStore = STORE_VERSIONS.includes(reactReduxVersion)
+  const isTuned = reactReduxVersion === TUNED_VERSION
+  const tunedEntry = path.join('src/scenarios', scenarioName, 'tuned', 'index.tsx')
+  const entryPoint = isStore
+    ? path.join('src/scenarios', scenarioName, 'store', 'index.tsx')
+    : isTuned && fs.existsSync(tunedEntry)
+      ? tunedEntry
+      : path.join('src/scenarios', scenarioName, 'index.tsx')
+  if (isStore && !fs.existsSync(entryPoint)) {
+    console.log(`  (no store port for ${scenarioName}, skipping)`)
+    return
+  }
 
-  const { packageVersion, globals } = arms.get(reactReduxVersion)!
+  const { packageVersion, globals: armGlobalList } = isStore || isTuned
+    ? { packageVersion: '9.3.0', globals: [] as string[] }
+    : arms.get(reactReduxVersion)!
+  // In a --use-store build every arm gets the same seeded Math.random, so
+  // scenarios that roll dice (entity-list, derived-selectors, rapid-dispatch,
+  // ...) replay the same sequence in every arm and their DOM can be compared.
+  const globals = useStore ? [SEEDED_RANDOM, ...armGlobalList] : armGlobalList
   const reactReduxPackageVersion = `react-redux-${packageVersion}`
   const reactReduxPkgDir = path.dirname(
     require.resolve(`${reactReduxPackageVersion}/package.json`),
@@ -130,6 +181,39 @@ async function bundle(options: BuildOptions) {
       if (source === 'react-dom/client') {
         return reactDomProfilingPath
       }
+    },
+  }
+
+  // Points react, react-dom and scheduler (and their subpaths) at the vendored
+  // build for every arm when --use-store is on. The build has no
+  // react/compiler-runtime bundle, so that resolves to a shim identical to
+  // packages/react/src/ReactCompilerRuntime.js.
+  // Library code (redux's randomString, RTK's nanoid, react-dom's random
+  // keys) draws from its own generator, so how often an arm's libraries call
+  // Math.random doesn't shift the scenario's seeded dice (see SEEDED_RANDOM).
+  const libRandomPlugin: Plugin = {
+    name: 'lib-random',
+    transform(code, id) {
+      if (!/[\\/](node_modules|\.react-builds)[\\/]/.test(id)) return
+      if (!code.includes('Math.random()')) return
+      return {
+        code: code.replace(/\bMath\.random\(\)/g, 'globalThis.__libRandom()'),
+        map: null,
+      }
+    },
+  }
+
+  const reactBuildsPlugin: Plugin = {
+    name: 'react-builds-resolve',
+    enforce: 'pre',
+    resolveId(source) {
+      if (source === 'react/compiler-runtime') {
+        return path.join(__dirname, 'plugins/compiler-runtime-shim.js')
+      }
+      const m = /^(react|react-dom|scheduler)(?:\/(.+))?$/.exec(source)
+      if (!m) return
+      const file = path.join(reactBuildsDir, m[1], `${m[2] ?? 'index'}.js`)
+      if (fs.existsSync(file)) return file
     },
   }
 
@@ -180,11 +264,16 @@ async function bundle(options: BuildOptions) {
       'process.env.NODE_ENV': JSON.stringify('production'),
       'process.env.NAME': JSON.stringify(scenarioName),
       'process.env.RR_VERSION': JSON.stringify(reactReduxVersion),
+      'process.env.STORE_SYNC': JSON.stringify(
+        reactReduxVersion === STORE_SYNC_VERSION ? '1' : '0',
+      ),
     },
     plugins: [
       ...(useReactProfiling ? [reactDomProfilingPlugin] : []),
+      ...(useStore ? [reactBuildsPlugin, libRandomPlugin] : []),
       reactReduxResolvePlugin,
       babelRuntimeCjsFixPlugin,
+      ...(useCompiler ? [reactCompilerPlugin()] : []),
       ...(enableInstrumentation ? [instrumentationPlugin()] : []),
     ],
     build: {
@@ -300,10 +389,17 @@ async function main() {
   }
 
   generateDistIndex(availableVersions, allScenarios)
+  if (useCompiler) {
+    console.log(
+      `React Compiler: ${compilerStats.files} files, ${compilerStats.success} functions compiled, ${compilerStats.failed} bailouts`,
+    )
+    for (const f of [...new Set(compilerStats.failures)]) console.log('  bailout:', f)
+  }
 }
 
 console.log('Available versions: ', availableVersions)
 console.log('React profiling build: ', useReactProfiling)
+console.log('React Compiler: ', useCompiler)
 console.log('Available scenarios: ', allScenarios)
 
 main()

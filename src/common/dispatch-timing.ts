@@ -40,11 +40,30 @@ export const dispatchTimingMiddleware: Middleware = () => (next) => (action) => 
   }
 }
 
+export function recordDispatch(
+  action: string,
+  timestamp: number,
+  duration: number,
+) {
+  dispatchTimings.push({ action, duration, timestamp })
+}
+
+// The runner sets start/end around the CPU-profile window, so the count that
+// profiled JS is divided by covers the same span (not page load or mount).
+const benchWindow = { start: -Infinity, end: Infinity }
+// @ts-ignore
+window.__benchWindow = benchWindow
+
 export function getDispatchStats() {
-  const count = dispatchTimings.length
+  const inWindow = dispatchTimings.filter(
+    (e) => e.timestamp >= benchWindow.start && e.timestamp <= benchWindow.end,
+  )
+  const lifetimeCount = dispatchTimings.length
+  const count = inWindow.length
   if (count === 0) {
     return {
       count: 0,
+      lifetimeCount,
       nestedCount: nestedDispatchCount,
       totalTime: 0,
       avgTime: 0,
@@ -53,7 +72,7 @@ export function getDispatchStats() {
     }
   }
 
-  const durations = dispatchTimings.map((e) => e.duration)
+  const durations = inWindow.map((e) => e.duration)
   const totalTime = durations.reduce((sum, d) => sum + d, 0)
   const avgTime = totalTime / count
 
@@ -64,6 +83,7 @@ export function getDispatchStats() {
 
   return {
     count,
+    lifetimeCount,
     nestedCount: nestedDispatchCount,
     totalTime,
     avgTime,

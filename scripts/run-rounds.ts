@@ -2,7 +2,8 @@
 //   --versions a,b,c   versions to run (folder names under dist/); default 9.3.0,9.2.0-signals-selectors
 //   --lock-dir <dir>   write <dir>/BENCH_RUNNING while running, and wait for
 //                      <dir>/TESTS_RUNNING to disappear before each run
-// Runs from the benchmarks checkout root. Version order alternates per round.
+// Runs from the benchmarks checkout root. Version order rotates per round, so
+// over N rounds each of N versions runs in each position once.
 // Saves <scenario>_<version>_r<N>.json (and .cpuprofile) into outDir.
 import { $ } from 'bun'
 import fs from 'fs'
@@ -19,6 +20,8 @@ const versions = (takeOption('--versions') ?? '9.3.0,9.2.0-signals-selectors').s
 const lockDir = takeOption('--lock-dir')
 const [outDir, roundsStr, lengthStr, ...scenarioArgs] = args
 const rounds = Number(roundsStr)
+if (rounds % versions.length)
+  console.error(`warning: ${rounds} rounds don't balance ${versions.length} versions' order`)
 const scenarios = scenarioArgs.map((s) => {
   const [name, sec] = s.split(':')
   return { name, sec: sec ?? lengthStr }
@@ -40,7 +43,7 @@ async function waitForTests() {
 
 try {
   for (let r = 1; r <= rounds; r++) {
-    const order = r % 2 ? versions : [...versions].reverse()
+    const order = versions.map((_, i) => versions[(i + r - 1) % versions.length])
     for (const { name: scenario, sec } of scenarios) {
       for (const version of order) {
         await waitForTests()

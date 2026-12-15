@@ -25,7 +25,9 @@ const readFolderNames = (searchDir: string) => {
 
 const allScenarios = readFolderNames(path.resolve('src/scenarios'))
 
-const allBuiltVersions = readFolderNames(path.resolve('dist'))
+const distName = process.env.BENCH_DIST || 'dist'
+const port = Number(process.env.BENCH_PORT || 9999)
+const allBuiltVersions = readFolderNames(path.resolve(distName))
 
 const args = yargs(process.argv.slice(2))
   .option('scenarios', {
@@ -190,6 +192,26 @@ function computeModuleBreakdown(
   return breakdown
 }
 
+// JS+GC time from the CPU profiler over the measurement window (the same span
+// as the CDP metrics): every sample except (idle), (program) and (root), the
+// same total as scripts/profile-diff.ts. CDP ScriptDuration misses work that
+// runs in microtasks: react-redux's SyncLane render runs in a microtask after
+// dispatch returns, and the chat drivers dispatch from `await` continuations,
+// so for react-redux it undercounts by 30-50%, while Scheduler-task work
+// (use-store transitions) is fully counted. This metric counts both the same way.
+function computeProfiledJs(profile: V8CpuProfile): number {
+  const skip = new Set(
+    profile.nodes
+      .filter((n) => ['(idle)', '(program)', '(root)'].includes(n.callFrame.functionName))
+      .map((n) => n.id),
+  )
+  let total = 0
+  for (let i = 0; i < (profile.samples?.length ?? 0); i++) {
+    if (!skip.has(profile.samples![i])) total += profile.timeDeltas![i] ?? 0
+  }
+  return total / 1000
+}
+
 // --- Stats types ---
 
 interface BenchmarkStats {
@@ -214,6 +236,7 @@ interface BenchmarkStats {
     avgTime: number
   }
   wallTime: number
+  profiledJs?: number
   moduleBreakdown?: ModuleBreakdown
   instrumentation?: InstrumentationStats
   interactions?: Record<string, InteractionSeriesStats>
@@ -286,8 +309,10 @@ function calculateBenchmarkStats(
 
   // Module breakdown from V8 CPU profile (classified by chunk URL)
   let moduleBreakdown: ModuleBreakdown | undefined
+  let profiledJs: number | undefined
   if (cpuProfile) {
     moduleBreakdown = computeModuleBreakdown(cpuProfile)
+    profiledJs = computeProfiledJs(cpuProfile)
   }
 
   // Instrumentation stats (pass through)
@@ -302,6 +327,7 @@ function calculateBenchmarkStats(
     react,
     dispatch,
     wallTime,
+    profiledJs,
     moduleBreakdown,
     instrumentation,
     interactions,
@@ -510,8 +536,8 @@ async function runBenchmarks({
     console.log('Scenarios: ', scenarios)
   }
 
-  const distFolder = path.resolve('dist')
-  const server = await runServer(9999, distFolder)
+  const distFolder = path.resolve(distName)
+  const server = await runServer(port, distFolder)
 
   const allResults: Record<string, Record<string, BenchmarkStats>> = {}
 
@@ -527,8 +553,11 @@ async function runBenchmarks({
         console.log(`  React-Redux version: ${version}`)
       }
 
+      // BENCH_CHROME_CHANNEL=chrome uses the installed Chrome instead of a
+      // Playwright-downloaded Chromium.
       const browser = await playwright.chromium.launch({
         headless,
+        channel: process.env.BENCH_CHROME_CHANNEL || undefined,
       })
 
       const folderPath = path.join(distFolder, version, scenario)
@@ -542,7 +571,7 @@ async function runBenchmarks({
         continue
       }
 
-      const URL = `http://localhost:9999/${version}/${scenario}`
+      const URL = `http://localhost:${port}/${version}/${scenario}`
       try {
         if (!jsonOutput) {
           console.log(`    Running benchmark... (${length} seconds)`)
