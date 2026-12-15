@@ -84898,6 +84898,18 @@ var Environment2 = class {
     __privateGet(this, _shadowedGlobals).set(name, isShadowed);
     return isShadowed;
   }
+  /**
+   * Whether `name`, loaded as a global (LoadGlobal) in the compiled function,
+   * is bound at program scope or not bound at all. A component declared inside
+   * another function loads bindings from that function's scope the same way
+   * as module locals, so code outlined to module scope must not reference
+   * them: there they are undefined.
+   */
+  isModuleScopeGlobal(name) {
+    var _a;
+    const binding = (_a = this.parentFunction.scope.parent) == null ? void 0 : _a.getBinding(name);
+    return binding == null || binding.scope.path.isProgram();
+  }
   isHoistedIdentifier(node) {
     return __privateGet(this, _hoistedIdentifiers).has(node);
   }
@@ -100646,6 +100658,19 @@ function getContextReassignment(fn, contextVariables, isFunctionExpression, isAs
 }
 
 // src/Optimization/OutlineFunctions.ts
+function loadsOnlyModuleScopeGlobals(fn) {
+  for (const [, block] of fn.body.blocks) {
+    for (const { value } of block.instructions) {
+      if (value.kind === "LoadGlobal" && (value.binding.kind === "ModuleLocal" || value.binding.kind === "Global") && !fn.env.isModuleScopeGlobal(value.binding.name)) {
+        return false;
+      }
+      if ((value.kind === "FunctionExpression" || value.kind === "ObjectMethod") && !loadsOnlyModuleScopeGlobals(value.loweredFunc.func)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 function outlineFunctions(fn, fbtOperands) {
   var _a;
   for (const [, block] of fn.body.blocks) {
@@ -100660,7 +100685,7 @@ function outlineFunctions(fn, fbtOperands) {
         outlineFunctions(value.loweredFunc.func, fbtOperands);
       }
       if (value.kind === "FunctionExpression" && value.loweredFunc.func.context.length === 0 && // TODO: handle outlining named functions
-      value.loweredFunc.func.id === null && !fbtOperands.has(lvalue.identifier.id)) {
+      value.loweredFunc.func.id === null && !fbtOperands.has(lvalue.identifier.id) && loadsOnlyModuleScopeGlobals(value.loweredFunc.func)) {
         const loweredFunc = value.loweredFunc.func;
         const id = fn.env.generateGloballyUniqueIdentifierName(
           (_a = loweredFunc.id) != null ? _a : loweredFunc.nameHint
@@ -102337,7 +102362,10 @@ function outlineJSX(fn) {
 function outlineJsxImpl(fn, outlinedFns) {
   const globals = /* @__PURE__ */ new Map();
   function processAndOutlineJSX(state, rewriteInstr) {
-    if (state.jsx.length <= 1) {
+    if (state.jsx.length === 0) {
+      return;
+    }
+    if (state.jsx.length === 1 && state.jsx[0].value.tag.kind !== "Identifier") {
       return;
     }
     const result = process2(
@@ -102437,7 +102465,7 @@ function outlineJsxImpl(fn, outlinedFns) {
     if (rewriteInstr.size > 0) {
       const newInstrs = [];
       for (let i = 0; i < block.instructions.length; i++) {
-        const id = i + 1;
+        const id = block.instructions[i].id;
         if (rewriteInstr.has(id)) {
           const instrs = rewriteInstr.get(id);
           newInstrs.push(...instrs);
@@ -102560,7 +102588,7 @@ function emitOutlinedFn(env, jsx, oldProps, globals) {
   );
   instructions.push(destructurePropsInstr);
   const updatedJsxInstructions = emitUpdatedJsx(jsx, oldToNewProps);
-  const loadGlobalInstrs = emitLoadGlobals(jsx, globals);
+  const loadGlobalInstrs = emitLoadGlobals(env, jsx, globals);
   if (!loadGlobalInstrs) {
     return null;
   }
@@ -102602,12 +102630,16 @@ function emitOutlinedFn(env, jsx, oldProps, globals) {
   };
   return fn;
 }
-function emitLoadGlobals(jsx, globals) {
+function emitLoadGlobals(env, jsx, globals) {
   const instructions = [];
   for (const { value } of jsx) {
     if (value.tag.kind === "Identifier") {
       const loadGlobalInstr = globals.get(value.tag.identifier.id);
       if (!loadGlobalInstr) {
+        return null;
+      }
+      const { binding } = loadGlobalInstr.value;
+      if ((binding.kind === "ModuleLocal" || binding.kind === "Global") && !env.isModuleScopeGlobal(binding.name)) {
         return null;
       }
       instructions.push(loadGlobalInstr);
