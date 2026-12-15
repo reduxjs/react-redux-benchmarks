@@ -8,7 +8,7 @@
  *   list     List saved result files with metadata
  *
  * Usage:
- *   bun bench.ts run --rr-dir ../markerikson-react-redux [--label name] [--sha commit --exports file] [-l 10]
+ *   bun bench.ts run --rr-dir ../markerikson-react-redux [--label name] [--sha commit] [--exports file] [-l 10]
  *   bun bench.ts compare results/baseline.json results/experiment.json
  *   bun bench.ts list
  */
@@ -83,6 +83,7 @@ interface BenchmarkStats {
   };
   dispatch: {
     count: number;
+    nestedCount?: number;
     totalTime: number;
     avgTime: number;
   };
@@ -199,7 +200,10 @@ async function runBenchmarks(args: string[]) {
 
   ensureResultsDir();
 
-  // If --sha, checkout and apply exports override
+  // --sha checks out a commit; --exports swaps in an exports.ts. They are
+  // independent: --exports alone applies the override to the current
+  // working tree, which is how the signal-selector build gets produced
+  // without that override living in the react-redux repo.
   let originalExports: string | null = null;
   let originalHead: string | null = null;
 
@@ -211,18 +215,24 @@ async function runBenchmarks(args: string[]) {
 
     await $`git checkout -- src/exports.ts`.cwd(rrDir);
     await $`git checkout ${sha}`.cwd(rrDir);
-
-    if (exportsFile) {
-      const exportsPath = path.resolve(exportsFile);
-      if (!fs.existsSync(exportsPath)) {
-        console.error(`Error: exports file not found: ${exportsPath}`);
-        process.exit(1);
-      }
-      console.log(`[2/7] Applying exports override: ${exportsFile}`);
-      fs.copyFileSync(exportsPath, path.join(rrDir, "src/exports.ts"));
-    }
   } else {
     console.log("[1/7] Using current working tree...");
+  }
+
+  if (exportsFile) {
+    const exportsPath = path.resolve(exportsFile);
+    if (!fs.existsSync(exportsPath)) {
+      console.error(`Error: exports file not found: ${exportsPath}`);
+      process.exit(1);
+    }
+    // Only read the original if --sha did not already save it, so a
+    // combined run restores the file the user actually started with.
+    if (originalExports === null) {
+      originalExports = fs.readFileSync(path.join(rrDir, "src/exports.ts"), "utf-8");
+    }
+    console.log(`[2/7] Applying exports override: ${exportsFile}`);
+    fs.copyFileSync(exportsPath, path.join(rrDir, "src/exports.ts"));
+  } else {
     console.log("[2/7] No exports override needed");
   }
 
@@ -238,7 +248,7 @@ async function runBenchmarks(args: string[]) {
   try {
     // Build react-redux
     console.log("[3/7] Building react-redux...");
-    await $`yarn build`.cwd(rrDir);
+    await $`pnpm build`.cwd(rrDir);
 
     // Yalc publish
     console.log("[4/7] Publishing via yalc...");
@@ -249,6 +259,16 @@ async function runBenchmarks(args: string[]) {
     try { await $`pnpm remove react-redux`.cwd(BENCH_DIR).quiet(); } catch { /* ok if not installed */ }
     await $`yalc add react-redux`.cwd(BENCH_DIR);
     await $`pnpm install`.cwd(BENCH_DIR);
+
+    // Scenario bundles resolve the signals build via the
+    // `react-redux-${SIGNALS_VERSION}: file:.yalc/react-redux` package.json alias.
+    // pnpm does NOT re-materialize the alias's copy under node_modules/.pnpm after
+    // a yalc push — `pnpm install` (even --force) says "Already up to date" and
+    // leaves it stale. Remove + re-add forces a fresh copy.
+    const aliasName = `react-redux-${SIGNALS_VERSION}`;
+    const aliasSpec = `${aliasName}@file:.yalc/react-redux`;
+    try { await $`pnpm remove ${aliasName}`.cwd(BENCH_DIR).quiet(); } catch { /* ok if not installed */ }
+    await $`pnpm add ${aliasSpec}`.cwd(BENCH_DIR);
 
     // Build benchmarks
     console.log("[6/7] Building benchmarks (instrumented)...");
@@ -290,14 +310,17 @@ async function runBenchmarks(args: string[]) {
     fs.writeFileSync(outFile, JSON.stringify(resultFile, null, 2));
     console.log(`\nResults saved to: ${outFile}`);
   } finally {
-    // Restore original state if we checked out a sha
+    // Restore whatever we disturbed. --sha and --exports are restored
+    // independently: an exports-only run must not leave the override
+    // sitting in the working tree.
     if (sha && originalHead) {
       console.log(`\nRestoring original state (${originalHead})...`);
       await $`git checkout -- src/exports.ts`.cwd(rrDir).quiet().nothrow();
       await $`git checkout ${originalHead}`.cwd(rrDir).quiet().nothrow();
-      if (originalExports) {
-        fs.writeFileSync(path.join(rrDir, "src/exports.ts"), originalExports);
-      }
+    }
+    if (originalExports !== null) {
+      if (!sha) console.log(`\nRestoring original src/exports.ts...`);
+      fs.writeFileSync(path.join(rrDir, "src/exports.ts"), originalExports);
     }
   }
 }
@@ -341,6 +364,7 @@ async function compareResults(files: string[]) {
     reconcile: number | null;
     recNum: number | null;
     rrTime: number | null;
+    blocked: number | null;
   }
 
   function extract(r: ResultFile, scenario: string): Row | null {
@@ -355,6 +379,7 @@ async function compareResults(files: string[]) {
       reconcile: stats.instrumentation?.reconcileTime ?? null,
       recNum: stats.instrumentation?.reconcileCount ?? null,
       rrTime: stats.moduleBreakdown?.["react-redux"] ?? null,
+      blocked: stats.dispatch.totalTime,
     };
   }
 
@@ -362,6 +387,7 @@ async function compareResults(files: string[]) {
   type MetricDef = [string, (r: Row) => number | null, number];
   const metrics: MetricDef[] = [
     ["Script",    (r) => r.script,    0],
+    ["Blocked",   (r) => r.blocked,   0],
     ["SigSel",    (r) => r.sigSel,    1],
     ["Sig#",      (r) => r.sigNum,    0],
     ["Reconcile", (r) => r.reconcile, 1],
@@ -431,7 +457,7 @@ async function compareResults(files: string[]) {
 
 function reportResults(args: string[]) {
   let file = "";
-  let base = "9.2.0";
+  let base = "9.3.0";
   let target = SIGNALS_VERSION;
 
   for (let i = 0; i < args.length; i++) {
@@ -481,8 +507,8 @@ function reportResults(args: string[]) {
   console.log(`- Run: ${m.timestamp.slice(0, 19).replace("T", " ")} UTC, ${m.benchmarkArgs.length}s per scenario`);
   console.log(`- Comparing: \`${base}\` (base) → \`${target}\``);
   console.log("");
-  console.log("| Scenario | Script (ms) | Dispatch avg (ms) | Avg update (ms) | Renders |");
-  console.log("| --- | --- | --- | --- | --- |");
+  console.log("| Scenario | Script (ms) | Blocked (ms) | Mount (ms) | Dispatch avg (ms) | Avg update (ms) | Renders |");
+  console.log("| --- | --- | --- | --- | --- | --- | --- |");
 
   for (const scenario of scenarios) {
     const baseStats = data.results[scenario]?.[base];
@@ -491,6 +517,8 @@ function reportResults(args: string[]) {
 
     const cols = [
       cell(baseStats?.cdp.scriptDuration, targetStats?.cdp.scriptDuration, 0),
+      cell(baseStats?.dispatch.totalTime, targetStats?.dispatch.totalTime, 0),
+      cell(baseStats?.react.mountTime, targetStats?.react.mountTime, 1),
       cell(baseStats?.dispatch.avgTime, targetStats?.dispatch.avgTime, 2),
       cell(baseStats?.react.avgUpdateTime, targetStats?.react.avgUpdateTime, 2),
       cell(baseStats?.react.renderCount, targetStats?.react.renderCount, 0),
@@ -500,6 +528,8 @@ function reportResults(args: string[]) {
 
   console.log("");
   console.log("_Negative deltas = better (less time / fewer renders). Render counts can rise when the base build drops frames under load._");
+  console.log("");
+  console.log("_`Blocked` = total ms inside `dispatch()`, outermost dispatch only. It shows where work runs, not how much: read it next to `Script`. It can exceed `Script` because the dispatch window also covers layout, GC, and other non-script task time._");
 }
 
 function listResults() {
@@ -579,7 +609,10 @@ Run options:
   --rr-dir <path>     Path to react-redux repo (required)
   --label <name>      Label for this run (auto-generated from git if omitted)
   --sha <commit>      Checkout this commit before building
-  --exports <file>    Copy this file as src/exports.ts before building
+  --exports <file>    Copy this file as src/exports.ts before building,
+                      restoring the original afterwards. Works with or
+                      without --sha. Use bench-exports.ts to build the
+                      signal-selector variant from a stock checkout.
   -l, --length <sec>  Seconds per benchmark (default: 10)
   -s, --scenarios <s> Comma-separated scenario list
 
@@ -587,7 +620,7 @@ Compare:
   bun bench.ts compare bench-results/baseline.json bench-results/experiment.json
 
 Report options:
-  --base <version>    Baseline version key (default: 9.2.0)
+  --base <version>    Baseline version key (default: 9.3.0)
   --target <version>  Comparison version key (default: ${SIGNALS_VERSION})
 
   bun bench.ts report bench-results/untrack-signals.json
@@ -595,6 +628,7 @@ Report options:
 Examples:
   bun bench.ts run --rr-dir ../markerikson-react-redux
   bun bench.ts run --rr-dir ../markerikson-react-redux --label my-fix -l 10
+  bun bench.ts run --rr-dir ../markerikson-react-redux --exports bench-exports.ts
   bun bench.ts run --rr-dir ../markerikson-react-redux --sha 471666e --exports bisect-results/exports-471666e.ts
     `);
     process.exit(command ? 1 : 0);

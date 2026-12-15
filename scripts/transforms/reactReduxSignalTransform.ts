@@ -20,37 +20,53 @@ function applySplices(code: string, splices: Splice[]): string {
 /**
  * Instrument the reconcileState() call in SignalProvider's onStateChange.
  *
- * Target pattern in the bundle:
+ * Target patterns in the bundle (newest first):
  * ```js
+ * const changedRootKeys = reconcileState(prev, next, registry, alienEngine);
+ * const changedRootKeys = reconcileState(prev, next, registry, engine);
  * reconcileState(prev, next, registry, engine);
  * ```
+ * The last argument is matched as a metavariable so the engine binding's
+ * name can change without breaking the transform.
  *
- * Wraps with reconcileTime/reconcileCount timing.
+ * Wraps the whole statement with reconcileTime/reconcileCount timing,
+ * preserving the declaration (and its return value) when present.
  */
 export function transformSignalProvider(code: string): string {
   const root = parse(Lang.JavaScript, code).root();
 
-  // Find the reconcileState call expression statement
-  const reconcileCall = root.find({
+  // Newer builds capture the return value (changed root keys for the
+  // coarse tier). Match the full declaration so we wrap around it instead
+  // of splicing into the middle of `const ... = ...`.
+  let reconcileStmt = root.find({
     rule: {
-      pattern: "reconcileState(prev, next, registry, engine)",
+      pattern:
+        "const changedRootKeys = reconcileState(prev, next, registry, $ENGINE)",
     },
   });
 
-  if (!reconcileCall) {
-    throw new Error(
-      "[instrument] transformSignalProvider FAILED: Could not find reconcileState(prev, next, registry, engine) call. " +
-      "The react-redux bundle patterns may have changed. Update the ast-grep pattern in reactReduxSignalTransform.ts."
-    );
-  }
-
-  // Navigate to the expression_statement parent so we wrap the full statement
-  // including its semicolon, not just the call expression.
-  const reconcileStmt = reconcileCall.parent();
   if (!reconcileStmt) {
-    throw new Error(
-      "[instrument] transformSignalProvider FAILED: reconcileState call has no parent statement node."
-    );
+    // Older builds: bare call statement. Match the call, then wrap its
+    // parent expression_statement.
+    const reconcileCall = root.find({
+      rule: {
+        pattern: "reconcileState(prev, next, registry, $ENGINE)",
+      },
+    });
+
+    if (!reconcileCall) {
+      throw new Error(
+        "[instrument] transformSignalProvider FAILED: Could not find reconcileState(prev, next, registry, $ENGINE) call (bare or `const changedRootKeys = ...` form). " +
+        "The react-redux bundle patterns may have changed. Update the ast-grep pattern in reactReduxSignalTransform.ts."
+      );
+    }
+
+    reconcileStmt = reconcileCall.parent();
+    if (!reconcileStmt) {
+      throw new Error(
+        "[instrument] transformSignalProvider FAILED: reconcileState call has no parent statement node."
+      );
+    }
   }
 
   const range = reconcileStmt.range();
@@ -82,15 +98,21 @@ export function transformSignalProvider(code: string): string {
  *
  * Target pattern in the bundle (as of current yalc build):
  * ```js
- * const selectorComputed = engine.computed(() => {
- *   const state = store.getState();
- *   const proxy = createTrackingProxy(state, "", registry, registry.proxyCache);
- *   const result = selectorRef.current(proxy);
- *   const proxyPath = getProxyPath(result);
- *   if (proxyPath !== void 0) { ... }
- *   return result;
+ * const selectorComputed = computed(() => {
+ *   selectorVersionSignal.get();
+ *   pendingError = null;
+ *   try {
+ *     const state = store.getState();
+ *     ...
+ *     const proxy = createTrackingProxy(state, "", registry, registry.proxyCache, leafTracker);
+ *     const result = selectorRef.current(proxy);
+ *     ...
+ *     return untrackResult(result);
+ *   } catch (e) { ... }
  * });
  * ```
+ * Older builds called `engine.computed(...)` and returned `result` directly;
+ * both shapes are accepted.
  *
  * Strategy: insert timer before first statement, insert timing accumulation
  * before `return result` inside the computed callback.
@@ -102,7 +124,10 @@ export function transformSignalSelector(code: string): string {
   // Try `const state = store.getState()` first (separate declaration),
   // fall back to finding `createTrackingProxy` if state is inlined.
   const insideComputed = {
-    pattern: "engine.computed($FN)",
+    any: [
+      { pattern: "const selectorComputed = computed($FN)" },
+      { pattern: "const selectorComputed = engine.computed($FN)" },
+    ],
     stopBy: "end",
   };
 
@@ -125,7 +150,7 @@ export function transformSignalSelector(code: string): string {
 
   if (!firstStmt) {
     throw new Error(
-      "[instrument] transformSignalSelector FAILED: Could not find first statement inside engine.computed() callback. " +
+      "[instrument] transformSignalSelector FAILED: Could not find first statement inside the selectorComputed callback. " +
       "Expected `const state = store.getState()` or `const proxy = createTrackingProxy(...)`. " +
       "The react-redux bundle patterns may have changed. Update the ast-grep pattern in reactReduxSignalTransform.ts."
     );
@@ -135,6 +160,11 @@ export function transformSignalSelector(code: string): string {
   // Newer builds untrack the result at the boundary: `return untrackResult(result)`.
   // Older builds return it directly: `return result`.
   const untrackReturnStmt = root.find({
+    rule: {
+      pattern: "return untrackResult(result, $$$REST)",
+      inside: insideComputed,
+    },
+  }) ?? root.find({
     rule: {
       pattern: "return untrackResult(result)",
       inside: insideComputed,
@@ -151,7 +181,7 @@ export function transformSignalSelector(code: string): string {
 
   if (!untrackReturnStmt && !plainReturnStmt) {
     throw new Error(
-      "[instrument] transformSignalSelector FAILED: Could not find `return untrackResult(result)` or `return result` inside engine.computed(). " +
+      "[instrument] transformSignalSelector FAILED: Could not find `return untrackResult(result)` or `return result` inside the selectorComputed callback. " +
       "The react-redux bundle patterns may have changed. Update the ast-grep pattern in reactReduxSignalTransform.ts."
     );
   }
@@ -172,10 +202,14 @@ export function transformSignalSelector(code: string): string {
   if (untrackReturnStmt) {
     // Hoist the untrack call so its cost lands inside the measured window.
     const range = untrackReturnStmt.range();
+    const untrackCall = untrackReturnStmt
+      .text()
+      .replace(/^return\s+/, "")
+      .replace(/;\s*$/, "");
     splices.push({
       offset: range.start.index,
       deleteCount: range.end.index - range.start.index,
-      insert: `const __untracked = untrackResult(result); ${accum} return __untracked`,
+      insert: `const __untracked = ${untrackCall}; ${accum} return __untracked;`,
     });
   } else {
     const range = plainReturnStmt!.range();
@@ -187,7 +221,7 @@ export function transformSignalSelector(code: string): string {
   }
 
   console.log(
-    "[instrument] Wrapped engine.computed() selector callback with signalSelectorTime timing"
+    "[instrument] Wrapped selectorComputed callback with signalSelectorTime timing"
   );
 
   return applySplices(code, splices);

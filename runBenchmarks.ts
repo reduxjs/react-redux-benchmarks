@@ -6,7 +6,7 @@ import playwright from 'playwright'
 import fs from 'fs'
 import Table from 'cli-table2'
 import glob from 'glob'
-import yargs from 'yargs/yargs'
+import yargs from 'yargs'
 import chalk from 'chalk'
 
 import {
@@ -17,6 +17,7 @@ import {
 } from './utils/server'
 
 import type { InstrumentationStats } from './src/common/instrumentation'
+import type { InteractionSeriesStats } from './src/common/interaction-timing'
 
 const readFolderNames = (searchDir: string) => {
   return glob.sync('*/', { cwd: searchDir }).map((s) => s.replace('/', ''))
@@ -208,12 +209,15 @@ interface BenchmarkStats {
   }
   dispatch: {
     count: number
+    nestedCount: number
     totalTime: number
     avgTime: number
   }
   wallTime: number
   moduleBreakdown?: ModuleBreakdown
   instrumentation?: InstrumentationStats
+  interactions?: Record<string, InteractionSeriesStats>
+  signalCounters?: Record<string, number>
 }
 
 function calculateBenchmarkStats(
@@ -275,6 +279,7 @@ function calculateBenchmarkStats(
   // Dispatch timing
   const dispatch = {
     count: dispatchStats.count,
+    nestedCount: dispatchStats.nestedCount,
     totalTime: dispatchStats.totalTime,
     avgTime: dispatchStats.avgTime,
   }
@@ -288,7 +293,20 @@ function calculateBenchmarkStats(
   // Instrumentation stats (pass through)
   const instrumentation = results.instrumentationStats ?? undefined
 
-  return { cdp, react, dispatch, wallTime, moduleBreakdown, instrumentation }
+  const interactions = results.interactionStats as
+    | Record<string, InteractionSeriesStats>
+    | undefined
+
+  return {
+    cdp,
+    react,
+    dispatch,
+    wallTime,
+    moduleBreakdown,
+    instrumentation,
+    interactions,
+    signalCounters: results.signalCounters,
+  }
 }
 
 // --- Output ---
@@ -385,6 +403,38 @@ function printBenchmarkResults(
       }
     }
     console.log(profileTable.toString())
+  }
+
+  const interactionNames = [
+    ...new Set(
+      versions.flatMap((v) =>
+        Object.keys(versionPerfEntries[v].interactions ?? {}),
+      ),
+    ),
+  ].sort()
+  if (interactionNames.length > 0) {
+    const interactionTable: any = new Table({
+      head: ['Interaction', 'Version', 'Count', 'Mean', 'p50', 'p95', 'Max', 'Commit p50'],
+      style: { head: ['red'] },
+      colAligns,
+    })
+    for (const name of interactionNames) {
+      for (const version of versions) {
+        const s = versionPerfEntries[version].interactions?.[name]
+        if (!s) continue
+        interactionTable.push([
+          name,
+          version,
+          s.count,
+          s.mean.toFixed(2),
+          s.p50.toFixed(2),
+          s.p95.toFixed(2),
+          s.max.toFixed(2),
+          s.commitP50?.toFixed(2) ?? 'N/A',
+        ])
+      }
+    }
+    console.log(interactionTable.toString())
   }
 
   // Instrumentation table (only when --instrument)
@@ -507,6 +557,14 @@ async function runBenchmarks({
 
         if (saveProfiles && results.cpuProfile) {
           saveCpuProfile(results.cpuProfile, scenario, version)
+        }
+        if (results.heapProfile) {
+          const dir = path.resolve('profiles')
+          fs.mkdirSync(dir, { recursive: true })
+          fs.writeFileSync(
+            path.join(dir, `${scenario}_${version}.heapprofile`),
+            JSON.stringify(results.heapProfile),
+          )
         }
 
         versionPerfEntries[version] = calculateBenchmarkStats(results)

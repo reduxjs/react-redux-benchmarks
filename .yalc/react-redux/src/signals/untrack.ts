@@ -1,85 +1,55 @@
-import { getProxyTarget } from './trackingProxy'
-import {
-  beginEvaluationQueue,
-  clearEvaluationQueue,
-  drainEvaluationQueue,
-} from './untrackQueue'
+import { getProbeTarget, getProxyTarget } from './proxyIdentity'
 
-/**
- * Strategy for stripping tracking proxies from selector results before
- * they cross the hook boundary into React.
- *
- * - 'recursive': proxy-memoize style — walk the result, swap every
- *   tracking proxy for its raw target in place, stop descending at each
- *   proxy (everything below a raw target is raw).
- * - 'registry': Immer/Mutative-style notification callbacks — proxies
- *   handed out during an evaluation register themselves; finalization
- *   uses those records instead of a blind recursive walk.
- * - 'none': hand the tracking proxies to React unchanged (the old
- *   behavior). Kept for benchmarking the untrack overhead itself.
- */
-export type UntrackStrategy = 'recursive' | 'registry' | 'none'
+// Proxies already swapped out of each derived container. A memoized result
+// comes back unwrapped on a cache hit, so these are replayed to `onProxy`
+// to keep depending on the state objects it embeds.
+const strippedProxies = new WeakMap<object, object[]>()
 
-let strategy: UntrackStrategy = 'recursive'
-
-export function setUntrackStrategy(next: UntrackStrategy): void {
-  strategy = next
-}
-
-export function getUntrackStrategy(): UntrackStrategy {
-  return strategy
-}
-
-/**
- * Called at the start of each selector evaluation. For the 'registry'
- * strategy this activates the finalization queue so array-method
- * interceptors can register the containers they create; for the other
- * strategies it deactivates the queue so registration is a no-op.
- */
-export function beginUntrackEvaluation(): void {
-  if (strategy === 'registry') beginEvaluationQueue()
-  else clearEvaluationQueue()
+function recordStripped(container: object, proxy: object): void {
+  const list = strippedProxies.get(container)
+  if (list) list.push(proxy)
+  else strippedProxies.set(container, [proxy])
 }
 
 /**
  * Strip tracking proxies from a selector result so components, effects,
  * DevTools, and dispatch payloads only ever see raw (frozen) state.
  *
+ * proxy-memoize style: walk the result, swap every tracking proxy for its
+ * raw target in place, stop descending at each proxy (everything below a
+ * raw target is raw).
+ *
  * Derived containers built by the selector are mutated IN PLACE (proxy
  * values swapped for raw targets), preserving container identity across
- * evaluations — a memoized (reselect-cached) array keeps its identity,
- * and re-untracking it is an idempotent no-op.
- * @param result - The selector's return value
- * @returns The result with all tracking proxies replaced by raw state
+ * evaluations — a memoized (reselect-cached) array keeps its identity.
+ * Re-untracking it changes nothing but replays the proxies stripped from
+ * it earlier, so `onProxy` sees the same state objects on a cache hit.
+ *
+ * `onProxy` is called for every proxy that is stripped. The tracked path
+ * uses it to depend on the identity of each state object that leaves the
+ * selector, since the component holds that whole object.
  */
-export function untrackResult<R>(result: R): R {
-  if (strategy === 'none') return result
-
-  if (strategy === 'registry') {
-    // Immer/Mutative-style finalization: first finalize the containers
-    // the library itself created during this evaluation (registered by
-    // the array-method interceptors), then sweep the result for
-    // user-built containers. The shared seen-set means the sweep skips
-    // anything the queue already finalized.
-    const containers = drainEvaluationQueue()
-    if (containers.length === 0) return untrackRecursive(result, null)
-    const seen = new WeakSet<object>()
-    for (const container of containers) {
-      untrackRecursive(container, seen)
-    }
-    return untrackRecursive(result, seen)
-  }
-
-  return untrackRecursive(result, null)
+export function untrackResult<R>(
+  result: R,
+  onProxy?: (proxy: object) => void,
+): R {
+  return untrackRecursive(result, null, onProxy)
 }
 
-function untrackRecursive<R>(value: R, seen: WeakSet<object> | null): R {
+function untrackRecursive<R>(
+  value: R,
+  seen: WeakSet<object> | null,
+  onProxy: ((proxy: object) => void) | undefined,
+): R {
   if (value === null || typeof value !== 'object') return value
 
   // Tracking proxy: swap for the raw target. No descent — everything
   // reachable from a raw state object is raw.
   const target = getProxyTarget(value)
-  if (target !== undefined) return target as R
+  if (target !== undefined) {
+    onProxy?.(value)
+    return target as R
+  }
 
   // Frozen non-proxy objects can't be repaired in place. Raw state
   // subtrees (already frozen, can't contain proxies) are the common
@@ -87,23 +57,42 @@ function untrackRecursive<R>(value: R, seen: WeakSet<object> | null): R {
   // A user-frozen derived container holding proxies is unsupported.
   if (Object.isFrozen(value)) return value
 
+  // Probe proxies identify themselves through a key rather than the
+  // proxy map. Their shell target is unfrozen, so they reach this check.
+  const probeTarget = getProbeTarget(value)
+  if (probeTarget !== undefined) {
+    onProxy?.(value)
+    return probeTarget as R
+  }
+
   if (seen === null) seen = new WeakSet()
   else if (seen.has(value)) return value
   seen.add(value)
 
+  if (onProxy) {
+    const replay = strippedProxies.get(value)
+    if (replay) for (let i = 0; i < replay.length; i++) onProxy(replay[i])
+  }
+
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const v: unknown = value[i]
-      const u = untrackRecursive(v, seen)
-      if (u !== v) value[i] = u
+      const u = untrackRecursive(v, seen, onProxy)
+      if (u !== v) {
+        value[i] = u
+        recordStripped(value, v as object)
+      }
     }
     return value
   }
 
   if (value instanceof Map) {
     for (const [k, v] of value) {
-      const u = untrackRecursive(v, seen)
-      if (u !== v) value.set(k, u)
+      const u = untrackRecursive(v, seen, onProxy)
+      if (u !== v) {
+        value.set(k, u)
+        recordStripped(value, v as object)
+      }
     }
     return value
   }
@@ -111,7 +100,7 @@ function untrackRecursive<R>(value: R, seen: WeakSet<object> | null): R {
   if (value instanceof Set) {
     let replacements: Array<[unknown, unknown]> | null = null
     for (const v of value) {
-      const u = untrackRecursive(v, seen)
+      const u = untrackRecursive(v, seen, onProxy)
       if (u !== v) (replacements ??= []).push([v, u])
     }
     if (replacements) {
@@ -120,6 +109,7 @@ function untrackRecursive<R>(value: R, seen: WeakSet<object> | null): R {
       for (const [v, u] of replacements) {
         value.delete(v)
         value.add(u)
+        recordStripped(value, v as object)
       }
     }
     return value
@@ -128,8 +118,11 @@ function untrackRecursive<R>(value: R, seen: WeakSet<object> | null): R {
   const record = value as Record<string, unknown>
   for (const k of Object.keys(record)) {
     const v = record[k]
-    const u = untrackRecursive(v, seen)
-    if (u !== v) record[k] = u
+    const u = untrackRecursive(v, seen, onProxy)
+    if (u !== v) {
+      record[k] = u
+      recordStripped(record, v as object)
+    }
   }
   return value
 }

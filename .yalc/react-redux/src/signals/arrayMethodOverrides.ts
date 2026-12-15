@@ -1,17 +1,36 @@
+import { throwStateMutationError } from './mutationError'
 import type { PathSignalRegistry, StructureKind } from './pathSignalRegistry'
-import { registerRecordingHolder, unwrap } from './trackingProxy'
-import { registerEscapeCandidate } from './untrackQueue'
+import { getElementPathKey } from './arrayKeys'
+import {
+  getProxyPath,
+  getProxyTarget,
+  registerRecordingHolder,
+  unwrap,
+} from './proxyIdentity'
 
 /**
  * Non-mutating array methods that we override on the tracking proxy.
  *
  * The key optimization: callbacks scan elements WITHOUT per-element proxy
- * creation or per-element signal registration. Only the RESULTS get proxied —
- * so fine-grained signal dependencies are established only for the elements
- * the selector actually uses.
+ * creation or per-element signal registration, and elements that leave
+ * the array through a method (find, filter, map's `x => x`) leave as RAW
+ * objects with one identity dependency each on the element's path.
+ * `slice` also returns raw elements, under the coarse array dependency.
  *
  * Example: `state.items.find(i => i.id === 42)` scans 1000 items (fast),
- * then returns a proxy for the one match (registers signals for that element only).
+ * then returns the raw match and depends on `items.{id:42}`.
+ *
+ * **Why raw elements:** state is immutable, so any change inside an
+ * element replaces the element and fires its identity signal. Tracking
+ * individual fields of an element after it has left the array would be
+ * more precise but costs a proxy trap plus a signal registration per
+ * read — and elements handed to downstream code (Reselect result
+ * functions, `.filter` on the returned array) are typically read
+ * wholesale, thousands of reads per evaluation. The identity dependency
+ * can over-run the selector (a change to a field it didn't read), never
+ * miss an update; the result equality check keeps over-runs from
+ * becoming renders. Direct index access (`items[0].name`) still returns
+ * a tracking proxy and keeps field-level precision.
  *
  * **Dependency tracking for scans:**
  * - Callback methods (find, filter, some, every, findIndex, ...) pass a
@@ -30,62 +49,66 @@ import { registerEscapeCandidate } from './untrackQueue'
  *   join, concat, slice, ...) always register the coarse array signal.
  *
  * Categories:
- * - Subset operations (find, findLast, filter, slice): return proxied elements
+ * - Subset operations (find, findLast, filter): return raw elements with
+ *   identity dependencies; slice returns raw elements under the coarse
+ *   array dependency
+ * - map: scans through the recorder; results that are elements (own or
+ *   from another tracked object) come back raw with identity dependencies
  * - Primitive-returning (findIndex, indexOf, some, every, includes, etc.): return as-is
  * - Transform operations (concat, flat): return raw values (new structures, not subsets)
- * - Pass-through (map, forEach, reduce, flatMap): NOT overridden — callbacks need tracking
+ * - Pass-through (forEach, reduce, flatMap): NOT overridden — callbacks need tracking
  */
 
-type SubsetMethod = 'find' | 'findLast' | 'filter' | 'slice'
-type PrimitiveMethod =
-  | 'findIndex'
-  | 'findLastIndex'
-  | 'some'
-  | 'every'
-  | 'indexOf'
-  | 'lastIndexOf'
-  | 'includes'
-  | 'join'
-  | 'toString'
-  | 'toLocaleString'
-type TransformMethod = 'concat' | 'flat'
-
-type OverriddenMethod = SubsetMethod | PrimitiveMethod | TransformMethod
-
-const FIND_METHODS = new Set<OverriddenMethod>(['find', 'findLast'])
-
 /** Methods whose element dependencies come from what the callback reads. */
-const CALLBACK_METHODS = new Set<OverriddenMethod>([
+const CALLBACK_METHOD_LIST = [
   'find',
   'findLast',
   'filter',
+  'map',
   'findIndex',
   'findLastIndex',
   'some',
   'every',
-])
+] as const
 
-const OVERRIDDEN_METHODS = new Set<string>([
-  // Subset — return proxied results
-  'find',
-  'findLast',
-  'filter',
+const OTHER_METHOD_LIST = [
   'slice',
-  // Primitive-returning
-  'findIndex',
-  'findLastIndex',
-  'some',
-  'every',
   'indexOf',
   'lastIndexOf',
   'includes',
   'join',
   'toString',
   'toLocaleString',
-  // Transform — return raw values
   'concat',
   'flat',
+] as const
+
+export type CallbackMethod = (typeof CALLBACK_METHOD_LIST)[number]
+export type OverriddenMethod =
+  | CallbackMethod
+  | (typeof OTHER_METHOD_LIST)[number]
+
+const CALLBACK_METHODS = /* @__PURE__ */ new Set<string>(CALLBACK_METHOD_LIST)
+// A helper call instead of `new Set([...a, ...b])`: bundlers keep array spreads
+// at module level because they may run iterators, even under a PURE annotation.
+function unionSet(a: readonly string[], b: readonly string[]): Set<string> {
+  const set = new Set<string>(a)
+  for (const item of b) set.add(item)
+  return set
+}
+
+const OVERRIDDEN_METHODS = /* @__PURE__ */ unionSet(
+  CALLBACK_METHOD_LIST,
+  OTHER_METHOD_LIST,
+)
+const FIND_METHODS = /* @__PURE__ */ new Set<OverriddenMethod>([
+  'find',
+  'findLast',
 ])
+
+function isCallbackMethod(method: string): method is CallbackMethod {
+  return CALLBACK_METHODS.has(method)
+}
 
 /**
  * Check if a property name is an overridden array method.
@@ -96,20 +119,17 @@ export function isOverriddenArrayMethod(prop: string): boolean {
   return OVERRIDDEN_METHODS.has(prop)
 }
 
-function normalizeSliceIndex(index: number, length: number): number {
-  if (index < 0) {
-    return Math.max(length + index, 0)
-  }
-  return Math.min(index, length)
-}
-
 /**
  * A reusable recorder for array scan callbacks. One proxy is created per
  * method call (not per element); it reads from `holder.current`, which is
  * swapped to each element as the scan advances.
  */
-interface ScanRecorder {
+export interface ScanRecorder {
   proxy: object
+  /** Same handler over an array shell, so Array.isArray and
+   *  JSON.stringify treat array elements as arrays. Created on first use. */
+  arrayProxy: object | undefined
+  handler: ProxyHandler<object>
   holder: { current: unknown }
   /** String property names the callback read on elements. */
   recorded: Set<string>
@@ -118,19 +138,23 @@ interface ScanRecorder {
   fallback: boolean
 }
 
-function createScanRecorder(): ScanRecorder {
+// The probe tier records the whole array, so its recorders skip the
+// per-read bookkeeping and only keep the element's identity hidden.
+function createScanRecorder(recordsReads: boolean): ScanRecorder {
   const holder: { current: unknown } = { current: undefined }
   const recorder: ScanRecorder = {
     proxy: null as unknown as object,
+    arrayProxy: undefined,
+    handler: null as unknown as ProxyHandler<object>,
     holder,
     recorded: new Set(),
     fallback: false,
   }
 
-  recorder.proxy = new Proxy({} as Record<PropertyKey, unknown>, {
+  recorder.handler = {
     get(_obj, prop) {
       const current = holder.current as Record<PropertyKey, unknown>
-      if (typeof prop === 'symbol') return current[prop]
+      if (typeof prop === 'symbol' || !recordsReads) return current[prop]
       recorder.recorded.add(prop)
       const value = current[prop]
       if (value !== null && typeof value === 'object') {
@@ -141,35 +165,41 @@ function createScanRecorder(): ScanRecorder {
       return value
     },
     has(_obj, prop) {
-      if (typeof prop === 'string') recorder.recorded.add(prop)
+      if (typeof prop === 'string' && recordsReads) recorder.recorded.add(prop)
       return Reflect.has(holder.current as object, prop)
     },
     ownKeys() {
       recorder.fallback = true
       return Reflect.ownKeys(holder.current as object)
     },
-    getOwnPropertyDescriptor(_obj, prop) {
+    getOwnPropertyDescriptor(shell, prop) {
       recorder.fallback = true
       const desc = Object.getOwnPropertyDescriptor(
         holder.current as object,
         prop,
       )
-      // Frozen state props are non-configurable; the recorder's dummy
-      // target doesn't have them, so report configurable to satisfy
-      // proxy invariants.
-      return desc ? { ...desc, configurable: true } : desc
+      if (desc === undefined) return desc
+      // Frozen state props are non-configurable; the recorder's shell
+      // doesn't have them, so report configurable to satisfy proxy
+      // invariants. The array shell's own `length` is non-configurable
+      // and writable, which the report has to match.
+      if (prop === 'length' && Array.isArray(shell)) {
+        return { ...desc, writable: true }
+      }
+      return { ...desc, configurable: true }
     },
     getPrototypeOf() {
       return Object.getPrototypeOf(holder.current as object)
     },
-    set() {
-      return false
+    set(_obj, prop) {
+      throwStateMutationError('set', String(prop))
     },
-    deleteProperty() {
-      return false
+    deleteProperty(_obj, prop) {
+      throwStateMutationError('delete', String(prop))
     },
-  })
+  }
 
+  recorder.proxy = new Proxy({}, recorder.handler)
   registerRecordingHolder(recorder.proxy, holder)
   return recorder
 }
@@ -185,7 +215,12 @@ function createScanRecorder(): ScanRecorder {
 function presentElement(recorder: ScanRecorder, value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     recorder.holder.current = value
-    return recorder.proxy
+    if (!Array.isArray(value)) return recorder.proxy
+    if (recorder.arrayProxy === undefined) {
+      recorder.arrayProxy = new Proxy([], recorder.handler)
+      registerRecordingHolder(recorder.arrayProxy, recorder.holder)
+    }
+    return recorder.arrayProxy
   }
   recorder.fallback = true
   return value
@@ -214,7 +249,7 @@ function presentElement(recorder: ScanRecorder, value: unknown): unknown {
  * Errors in this table must err toward including a kind (over-firing).
  */
 const STRUCTURE_DEPS: Record<
-  string,
+  CallbackMethod,
   { matched: readonly StructureKind[]; missed: readonly StructureKind[] }
 > = {
   find: {
@@ -234,6 +269,10 @@ const STRUCTURE_DEPS: Record<
     missed: ['append', 'insertOrReorder'],
   },
   filter: {
+    matched: ['append', 'insertOrReorder', 'remove'],
+    missed: ['append', 'insertOrReorder', 'remove'],
+  },
+  map: {
     matched: ['append', 'insertOrReorder', 'remove'],
     missed: ['append', 'insertOrReorder', 'remove'],
   },
@@ -267,7 +306,7 @@ function finalizeScanDeps(
   registry: PathSignalRegistry,
   parentPath: string,
   target: readonly unknown[],
-  method: OverriddenMethod,
+  method: CallbackMethod,
   matched: boolean,
 ): void {
   if (recorder.fallback || recorder.recorded.size === 0) {
@@ -278,21 +317,284 @@ function finalizeScanDeps(
     registry.trackColumn(parentPath, prop).get()
   }
   const kinds = STRUCTURE_DEPS[method]
-  if (kinds) {
-    const wanted = matched ? kinds.matched : kinds.missed
-    for (const kind of wanted) {
-      registry.trackStructure(parentPath, kind).get()
+  for (const kind of matched ? kinds.matched : kinds.missed) {
+    registry.trackStructure(parentPath, kind).get()
+  }
+}
+
+/**
+ * Hand an element of this array to the caller: the raw value, plus an
+ * identity dependency on the element's path when it is an object.
+ * @param registry - Signal registry for dependency tracking
+ * @param parentPath - Path to the array in the state tree
+ * @param target - The raw frozen array
+ * @param index - Index of the element to emit
+ * @returns The raw element
+ */
+function emitElement(
+  registry: PathSignalRegistry,
+  parentPath: string,
+  target: readonly unknown[],
+  index: number,
+): unknown {
+  const value = target[index]
+  if (value !== null && typeof value === 'object') {
+    registry
+      .getOrCreate(getElementPathKey(registry, parentPath, index, value), value)
+      .get()
+  }
+  return value
+}
+
+/**
+ * Normalize a value returned from a `map` callback. A tracking proxy from
+ * elsewhere in the state tree (`ids.map(id => entities[id])`) comes back
+ * raw so the caller's downstream reads run on plain objects. Anything else
+ * is returned unchanged.
+ *
+ * The dependency goes on the proxy's parent container, not the element.
+ * Mapping a collection reads the whole container, and under immutability
+ * any element change replaces the container too, so the container version
+ * fires in exactly the cases a per-element dependency would. Per-element
+ * dependencies were strictly worse: when several hooks share a memoized
+ * collection selector, only the hook that hits the Reselect cache miss
+ * reads the elements, and the next time it re-runs on a cache hit it reads
+ * none of them — alien-signals then drops every element dependency, the
+ * registry releases every element signal, and the next collection change
+ * recreates them all.
+ * @param registry - Signal registry for dependency tracking
+ * @param value - The callback's return value
+ * @returns The value to place in the mapped array
+ */
+function emitMappedValue(
+  registry: PathSignalRegistry,
+  value: unknown,
+): unknown {
+  if (value === null || typeof value !== 'object') return value
+  const raw = getProxyTarget(value)
+  if (raw === undefined) return value
+  const path = getProxyPath(value)
+  if (path !== undefined && path !== '') {
+    const dot = path.lastIndexOf('.')
+    // Object-valued signals hold version counters, so the seed value only
+    // needs to be an object; the raw element stands in for the container.
+    registry.getOrCreate(dot === -1 ? path : path.substring(0, dot), raw).get()
+    // The get trap recorded this element as a leaf-object candidate. The
+    // container dependency covers it, so keep the leaf tracker from adding
+    // a per-element identity signal on top.
+    registry.evaluation.tracker?.traversedPaths.add(path)
+  }
+  return raw
+}
+
+/**
+ * The dependencies an array method run records. The tracked tier
+ * registers signals; the probe tier records the array as a whole value
+ * when it reads it, so it only has to cover state proxies a `map`
+ * callback hands back. Both tiers run the same `runArrayMethod`, so a
+ * selector observes the same values before and after promotion.
+ */
+export interface ArrayMethodDeps {
+  /** Whether scan callbacks' property reads are recorded. */
+  readonly recordsReads: boolean
+  /** An element leaves the array; returns the raw element. */
+  element(target: readonly unknown[], index: number): unknown
+  /** A state proxy came back from a `map` callback; returns the value to
+   *  place in the mapped array. */
+  mapped(value: unknown): unknown
+  /** Whether `value` is a state proxy of this tier. */
+  isStateProxy(value: object): boolean
+  /** A scan finished. */
+  scanned(
+    recorder: ScanRecorder,
+    target: readonly unknown[],
+    method: CallbackMethod,
+    matched: boolean,
+  ): void
+  /** A non-callback method read every element. */
+  readAll(target: readonly unknown[]): void
+}
+
+/**
+ * Run an overridden array method against the raw array. Scan callbacks
+ * get one shared recorder proxy per call, and elements that leave the
+ * array (find, filter, slice, `map(x => x)`, ...) leave raw.
+ * @param target - The raw array
+ * @param m - The overridden method
+ * @param args - The caller's arguments
+ * @param deps - What the calling tier records
+ * @returns The method's result
+ */
+export function runArrayMethod(
+  target: readonly unknown[],
+  m: OverriddenMethod,
+  args: unknown[],
+  deps: ArrayMethodDeps,
+): unknown {
+  // --- Callback-driven scans: record property reads, register column signals ---
+
+  if (isCallbackMethod(m)) {
+    const userCallback = args[0] as (
+      value: unknown,
+      index: number,
+      array: readonly unknown[],
+    ) => unknown
+    const thisArg = args[1]
+    const callback = (
+      value: unknown,
+      index: number,
+      array: readonly unknown[],
+    ): unknown => userCallback.call(thisArg, value, index, array)
+    const recorder = createScanRecorder(deps.recordsReads)
+
+    let result: unknown
+    let matched: boolean
+
+    if (m === 'filter') {
+      const matches: unknown[] = []
+      for (let i = 0; i < target.length; i++) {
+        if (callback(presentElement(recorder, target[i]), i, target)) {
+          matches.push(deps.element(target, i))
+        }
+      }
+      result = matches
+      matched = matches.length > 0
+    } else if (m === 'map') {
+      const mapped: unknown[] = []
+      // The recorder proxy is reused across elements, so a callback
+      // that embeds its element in a fresh object (`x => ({ item: x })`)
+      // would capture a recorder pointing at whichever element is
+      // scanned last. Once a callback returns a fresh object, redo that
+      // element and scan the rest with raw elements under the coarse
+      // array dependency.
+      let rawMode = false
+      for (let i = 0; i < target.length; i++) {
+        const element = target[i]
+        if (!rawMode) {
+          const out = callback(presentElement(recorder, element), i, target)
+          if (
+            out === recorder.proxy ||
+            (out !== undefined && out === recorder.arrayProxy)
+          ) {
+            mapped[i] = deps.element(target, i)
+            continue
+          }
+          if (out === null || typeof out !== 'object') {
+            mapped[i] = out
+            continue
+          }
+          if (deps.isStateProxy(out)) {
+            mapped[i] = deps.mapped(out)
+            continue
+          }
+          rawMode = true
+          recorder.fallback = true
+        }
+        const out = callback(element, i, target)
+        mapped[i] =
+          out !== null && typeof out === 'object' && deps.isStateProxy(out)
+            ? deps.mapped(out)
+            : out
+      }
+      result = mapped
+      matched = true
+    } else if (FIND_METHODS.has(m)) {
+      const isForward = m === 'find'
+      const step = isForward ? 1 : -1
+      const start = isForward ? 0 : target.length - 1
+      result = undefined
+      for (let i = start; i >= 0 && i < target.length; i += step) {
+        if (callback(presentElement(recorder, target[i]), i, target)) {
+          result = deps.element(target, i)
+          break
+        }
+      }
+      matched = result !== undefined
+    } else {
+      // findIndex / findLastIndex / some / every — primitive results
+      result = (target as any)[m](
+        (value: unknown, i: number, arr: readonly unknown[]) =>
+          callback(presentElement(recorder, value), i, arr),
+      )
+      if (m === 'findIndex' || m === 'findLastIndex') {
+        matched = result !== -1
+      } else {
+        // some: true = witness found; every: true = no counterexample
+        matched = result === true
+      }
     }
+
+    deps.scanned(recorder, target, m, matched)
+    return result
+  }
+
+  // --- Non-callback methods depend on all elements ---
+  deps.readAll(target)
+
+  // indexOf/lastIndexOf/includes compare by === (SameValueZero for
+  // includes). A proxy search argument is unwrapped so the comparison
+  // runs against raw array elements.
+  if (m === 'includes' || m === 'indexOf' || m === 'lastIndexOf') {
+    const unwrappedArgs = args.map((arg, i) => (i === 0 ? unwrap(arg) : arg))
+    return (target as any)[m](...unwrappedArgs)
+  }
+
+  // --- Other primitive and transform operations: call on raw array ---
+
+  return (target as any)[m](...args)
+}
+
+class TrackedDeps implements ArrayMethodDeps {
+  readonly recordsReads = true
+
+  constructor(
+    private readonly registry: PathSignalRegistry,
+    private readonly parentPath: string,
+  ) {}
+
+  element(target: readonly unknown[], index: number): unknown {
+    return emitElement(this.registry, this.parentPath, target, index)
+  }
+
+  mapped(value: unknown): unknown {
+    return emitMappedValue(this.registry, value)
+  }
+
+  isStateProxy(value: object): boolean {
+    return getProxyTarget(value) !== undefined
+  }
+
+  scanned(
+    recorder: ScanRecorder,
+    target: readonly unknown[],
+    method: CallbackMethod,
+    matched: boolean,
+  ): void {
+    finalizeScanDeps(
+      recorder,
+      this.registry,
+      this.parentPath,
+      target,
+      method,
+      matched,
+    )
+  }
+
+  // diffArray fires registry.update(parentPath, ...) for every visited
+  // array, so this signal fires on any descendant change. That's the
+  // right granularity: these methods read element identity or content
+  // wholesale (includes/indexOf compare refs, join/concat serialize all).
+  readAll(target: readonly unknown[]): void {
+    this.registry.getOrCreate(this.parentPath, target).get()
   }
 }
 
 /**
  * Create an interceptor for an array method that operates on the raw frozen
- * array, bypassing per-element proxy creation. Only results that the caller
- * will actually use get wrapped in tracking proxies.
+ * array, bypassing per-element proxy creation. Elements that leave the
+ * array come back raw with identity dependencies (see module comment).
  *
  * @param target - The raw frozen array
- * @param proxy - The tracking proxy wrapping this array (used to return proxied elements)
  * @param method - The method name being intercepted
  * @param registry - Signal registry for dependency tracking
  * @param parentPath - Path to this array in the state tree
@@ -300,105 +602,12 @@ function finalizeScanDeps(
  */
 export function createArrayMethodInterceptor(
   target: readonly unknown[],
-  proxy: object,
   method: string,
   registry: PathSignalRegistry,
   parentPath: string,
 ): (...args: unknown[]) => unknown {
+  const deps = new TrackedDeps(registry, parentPath)
   return function intercepted(...args: unknown[]): unknown {
-    const m = method as OverriddenMethod
-
-    // --- Callback-driven scans: record property reads, register column signals ---
-
-    if (CALLBACK_METHODS.has(m)) {
-      const callback = args[0] as (
-        value: unknown,
-        index: number,
-        array: readonly unknown[],
-      ) => boolean
-      const recorder = createScanRecorder()
-
-      let result: unknown
-      let matched: boolean
-
-      if (m === 'filter') {
-        const matches: unknown[] = []
-        for (let i = 0; i < target.length; i++) {
-          if (callback(presentElement(recorder, target[i]), i, target)) {
-            // Access through proxy to register signals for matching elements
-            matches.push((proxy as Record<string, unknown>)[i])
-          }
-        }
-        result = matches
-        matched = matches.length > 0
-        // Registry untrack strategy: we created this proxy-bearing array,
-        // so register it for direct finalization (Immer-callback analog).
-        registerEscapeCandidate(matches)
-      } else if (FIND_METHODS.has(m)) {
-        const isForward = m === 'find'
-        const step = isForward ? 1 : -1
-        const start = isForward ? 0 : target.length - 1
-        result = undefined
-        for (let i = start; i >= 0 && i < target.length; i += step) {
-          if (callback(presentElement(recorder, target[i]), i, target)) {
-            // Return proxied element — registers signals for just this one
-            result = (proxy as Record<string, unknown>)[i]
-            break
-          }
-        }
-        matched = result !== undefined
-      } else {
-        // findIndex / findLastIndex / some / every — primitive results
-        result = (target as any)[m](
-          (value: unknown, i: number, arr: readonly unknown[]) =>
-            callback(presentElement(recorder, value), i, arr),
-        )
-        if (m === 'findIndex' || m === 'findLastIndex') {
-          matched = result !== -1
-        } else {
-          // some: true = witness found; every: true = no counterexample
-          matched = result === true
-        }
-      }
-
-      finalizeScanDeps(recorder, registry, parentPath, target, m, matched)
-      return result
-    }
-
-    // --- Non-callback methods depend on all elements: coarse array signal ---
-    // diffArray fires registry.update(parentPath, ...) for every visited
-    // array, so this signal fires on any descendant change. That's the
-    // right granularity: these methods read element identity or content
-    // wholesale (includes/indexOf compare refs, join/concat serialize all).
-    registry.getOrCreate(parentPath, target).get()
-
-    if (m === 'slice') {
-      const rawStart = (args[0] as number) ?? 0
-      const rawEnd = (args[1] as number) ?? target.length
-      const start = normalizeSliceIndex(rawStart, target.length)
-      const end = normalizeSliceIndex(rawEnd, target.length)
-      const result: unknown[] = []
-      for (let i = start; i < end; i++) {
-        result.push((proxy as Record<string, unknown>)[i])
-      }
-      registerEscapeCandidate(result)
-      return result
-    }
-
-    // --- Identity-comparing methods: unwrap proxy arguments ---
-
-    // indexOf/lastIndexOf/includes compare by === (SameValueZero for includes).
-    // If the search argument is a tracking proxy, unwrap it to the raw target
-    // so the comparison works against raw array elements.
-    if (m === 'includes' || m === 'indexOf' || m === 'lastIndexOf') {
-      const unwrappedArgs = args.map((arg, i) =>
-        i === 0 ? unwrap(arg) : arg,
-      )
-      return (target as any)[m](...unwrappedArgs)
-    }
-
-    // --- Other primitive and transform operations: call on raw array ---
-
-    return (target as any)[m](...args)
+    return runArrayMethod(target, method as OverriddenMethod, args, deps)
   }
 }

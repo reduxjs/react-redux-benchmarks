@@ -7,6 +7,8 @@
  * reorders, insertions, and removals.
  */
 
+import type { PathSignalRegistry } from './pathSignalRegistry'
+
 /** Candidate key field names, checked in priority order. */
 const KEY_CANDIDATES = ['id', 'key', '_id', '__id'] as const
 
@@ -18,32 +20,11 @@ const KEY_CANDIDATES = ['id', 'key', '_id', '__id'] as const
  * @returns The key field name, or undefined if none found
  */
 export function findKeyField(obj: unknown): string | undefined {
-  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return undefined
   for (let i = 0; i < KEY_CANDIDATES.length; i++) {
     const candidate = KEY_CANDIDATES[i]
-    if (candidate in (obj as Record<string, unknown>)) {
-      const value = (obj as Record<string, unknown>)[candidate]
-      // Key must be a primitive that can be used in a path string
-      if (typeof value === 'string' || typeof value === 'number') {
-        return candidate
-      }
-    }
+    if (getKeyValue(obj, candidate) !== undefined) return candidate
   }
   return undefined
-}
-
-/**
- * Per-array metadata for identity-based tracking.
- * Stored in the registry, keyed by the array's parent path.
- */
-export interface ArrayMeta {
-  /** The property name used as the identity key (e.g., 'id') */
-  keyField: string
-  /**
-   * Map from key value → previous array element reference.
-   * Used by diff to match elements across prev/next arrays by identity.
-   */
-  entityMap: Map<string | number, unknown>
 }
 
 // Characters that corrupt path bookkeeping if they appear in a path
@@ -74,6 +55,38 @@ export function encodePathSegment(s: string): string {
     .replace(/"/g, '%22')
     .replace(/@/g, '%40')
 }
+
+/**
+ * Join an ALREADY-ENCODED segment (or an array index) onto a parent
+ * path. The root object's path is the empty string, so a root-level
+ * segment is the path by itself. Callers must run object keys through
+ * `encodePathSegment` first; array indexes need no encoding.
+ * @param parentPath - Path of the containing object ('' for the root)
+ * @param segment - Encoded segment or array index
+ * @returns The joined path key
+ */
+export function joinPath(parentPath: string, segment: string | number): string {
+  return parentPath ? parentPath + '.' + segment : String(segment)
+}
+
+/**
+ * Path of the `@@keys` meta signal for an object/array. Built raw (NOT
+ * via encodePathSegment): '@@keys' is a meta segment, and encoding
+ * would turn it into an ordinary (escaped) property path. A state key
+ * literally named '@@keys' encodes to '%40%40keys' and cannot collide.
+ * @param parentPath - Path of the object whose key set is tracked
+ * @returns The meta path key
+ */
+export function keysMetaPath(parentPath: string): string {
+  return joinPath(parentPath, '@@keys')
+}
+
+/**
+ * Initial value of an `@@keys` signal. The signal is a version counter:
+ * diff bumps it whenever the key set (or an array's length) changes,
+ * and nothing reads the value itself.
+ */
+export const KEYS_SEED = 0
 
 /**
  * Render a key value as a path segment fragment.
@@ -113,13 +126,13 @@ export function buildIdentityPath(
   keyField: string,
   keyValue: string | number,
 ): string {
-  const segment = `{${keyField}:${encodeKeyValue(keyValue)}}`
-  return arrayPath ? `${arrayPath}.${segment}` : segment
+  return joinPath(arrayPath, `{${keyField}:${encodeKeyValue(keyValue)}}`)
 }
 
 /**
  * Extract a key value from an array element.
- * Returns undefined if element is not an object or key field is missing.
+ * Returns undefined if element is not an object or the key is missing or
+ * not a string or number (it must fit in a path string).
  * @param element - The array element to extract the key from
  * @param keyField - The identity key field name
  * @returns The key value, or undefined if not extractable
@@ -128,7 +141,11 @@ export function getKeyValue(
   element: unknown,
   keyField: string,
 ): string | number | undefined {
-  if (element === null || typeof element !== 'object' || Array.isArray(element)) {
+  if (
+    element === null ||
+    typeof element !== 'object' ||
+    Array.isArray(element)
+  ) {
     return undefined
   }
   const value = (element as Record<string, unknown>)[keyField]
@@ -136,4 +153,36 @@ export function getKeyValue(
     return value
   }
   return undefined
+}
+
+/**
+ * Path key for an object element of a tracked array: the identity path
+ * (`items.{id:42}`) when the array has a detectable key field, otherwise
+ * the index path (`items.3`). Detects and records the array's key field
+ * on first use.
+ * @param registry - Signal registry holding per-array metadata
+ * @param arrayPath - Path of the containing array
+ * @param index - The element's index (number or canonical index string)
+ * @param element - The raw element object
+ * @returns The element's path key
+ */
+export function getElementPathKey(
+  registry: PathSignalRegistry,
+  arrayPath: string,
+  index: number | string,
+  element: object,
+): string {
+  if (!Array.isArray(element)) {
+    const keyField = registry.keyFieldFor(arrayPath, element)
+    if (keyField !== undefined) {
+      const kv = getKeyValue(element, keyField)
+      if (kv !== undefined) {
+        return buildIdentityPath(arrayPath, keyField, kv)
+      }
+    }
+  }
+  return joinPath(
+    arrayPath,
+    typeof index === 'number' ? index : encodePathSegment(index),
+  )
 }

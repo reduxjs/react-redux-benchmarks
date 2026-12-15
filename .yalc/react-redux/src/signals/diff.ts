@@ -1,18 +1,13 @@
 import {
   buildIdentityPath,
   encodePathSegment,
-  findKeyField,
   getKeyValue,
+  joinPath,
+  keysMetaPath,
 } from './arrayKeys'
-import type { ArrayMeta } from './arrayKeys'
 import type { PathSignalRegistry } from './pathSignalRegistry'
 import type { SignalEngine } from './types'
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  if (v === null || typeof v !== 'object') return false
-  const proto = Object.getPrototypeOf(v)
-  return proto === Object.prototype || proto === null
-}
+import { isPlainObject } from './objects'
 
 /**
  * Diff a plain object: recurse into changed properties.
@@ -40,7 +35,10 @@ function diffObject(
   for (let i = 0; i < nextKeys.length; i++) {
     const key = nextKeys[i]
 
-    if (!keysChanged && !(key in prev)) {
+    // Same length and the same key at every position means the same key
+    // set in the same order. Any mismatch is an added key or a reorder,
+    // and both change what Object.keys and spread return.
+    if (!keysChanged && key !== prevKeys[i]) {
       keysChanged = true
     }
 
@@ -50,28 +48,25 @@ function diffObject(
     // descend and re-fire the leaf signal on every dispatch).
     const prevVal = prev[key]
     const nextVal = next[key]
-    if (prevVal === nextVal || (prevVal !== prevVal && nextVal !== nextVal))
+    if (prevVal === nextVal || (prevVal !== prevVal && nextVal !== nextVal)) {
       continue
+    }
 
     // Keys are encoded to match the proxy's pathKey construction —
     // reserved path characters in state keys (dots, braces, '@') are
     // %-escaped on both sides.
-    const segment = encodePathSegment(key)
-    const childPath = parentPath ? parentPath + '.' + segment : segment
+    const childPath = joinPath(parentPath, encodePathSegment(key))
     if (registry.hasPrefix(childPath)) {
       diffAndUpdateSignals(prevVal, nextVal, childPath, registry)
     }
   }
 
   if (keysChanged) {
-    const keysPath = parentPath ? parentPath + '.@@keys' : '@@keys'
-    registry.update(keysPath, nextKeys)
+    registry.update(keysMetaPath(parentPath), nextKeys)
 
     for (let i = 0; i < prevKeys.length; i++) {
       if (!(prevKeys[i] in next)) {
-        const segment = encodePathSegment(prevKeys[i])
-        const childPath = parentPath ? parentPath + '.' + segment : segment
-        registry.prune(childPath)
+        registry.prune(joinPath(parentPath, encodePathSegment(prevKeys[i])))
       }
     }
   }
@@ -97,35 +92,13 @@ function diffArray(
   }
 
   if (prev.length !== next.length) {
-    const keysPath = parentPath ? parentPath + '.@@keys' : '@@keys'
-    registry.update(keysPath, next.length)
-    const lengthPath = parentPath ? parentPath + '.length' : 'length'
-    registry.update(lengthPath, next.length)
+    registry.update(keysMetaPath(parentPath), next)
+    registry.update(joinPath(parentPath, 'length'), next.length)
   }
 
-  let meta = registry.getArrayMeta(parentPath)
-  if (meta) {
-    if (meta.entityMap.size === 0 && prev.length > 0) {
-      for (let i = 0; i < prev.length; i++) {
-        const kv = getKeyValue(prev[i], meta.keyField)
-        if (kv !== undefined) meta.entityMap.set(kv, prev[i])
-      }
-    }
-  } else if (next.length > 0) {
-    const keyField = findKeyField(next[0])
-    if (keyField) {
-      const entityMap = new Map<string | number, unknown>()
-      for (let i = 0; i < prev.length; i++) {
-        const kv = getKeyValue(prev[i], keyField)
-        if (kv !== undefined) entityMap.set(kv, prev[i])
-      }
-      meta = { keyField, entityMap }
-      registry.setArrayMeta(parentPath, meta)
-    }
-  }
-
-  if (meta) {
-    diffArrayByKey(prev, next, parentPath, registry, meta)
+  const keyField = registry.keyFieldFor(parentPath, next[0])
+  if (keyField !== undefined) {
+    diffArrayByKey(prev, next, parentPath, registry, keyField)
   } else {
     diffArrayByIndex(prev, next, parentPath, registry)
   }
@@ -137,18 +110,16 @@ function diffArray(
  * remaining columns (can't shallow-compare — err toward firing).
  * @param prevItem - Previous element value
  * @param nextItem - Next element value
- * @param parentPath - Path to the containing array
  * @param registry - Signal registry to update
- * @param cols - Tracked column property names for this array
- * @param fired - Set of already-fired columns (dedup across elements)
+ * @param cols - Tracked columns for this array: column path → property
+ * @param fired - Column paths already fired (dedup across elements)
  * @returns void
  */
 function bumpColumnsForElement(
   prevItem: unknown,
   nextItem: unknown,
-  parentPath: string,
   registry: PathSignalRegistry,
-  cols: Set<string>,
+  cols: Map<string, string>,
   fired: Set<string>,
 ): void {
   if (
@@ -157,43 +128,24 @@ function bumpColumnsForElement(
     typeof prevItem === 'object' &&
     typeof nextItem === 'object'
   ) {
-    for (const prop of cols) {
-      if (fired.has(prop)) continue
+    for (const [path, prop] of cols) {
+      if (fired.has(path)) continue
       if (
         (prevItem as Record<string, unknown>)[prop] !==
         (nextItem as Record<string, unknown>)[prop]
       ) {
-        registry.bumpColumn(parentPath, prop)
-        fired.add(prop)
+        registry.bumpColumn(path)
+        fired.add(path)
       }
     }
   } else {
     // Non-object element changed — can't shallow-compare, fire everything
-    for (const prop of cols) {
-      if (!fired.has(prop)) {
-        registry.bumpColumn(parentPath, prop)
-        fired.add(prop)
+    for (const path of cols.keys()) {
+      if (!fired.has(path)) {
+        registry.bumpColumn(path)
+        fired.add(path)
       }
     }
-  }
-}
-
-/**
- * Fire every tracked column signal for an array. Used when elements
- * can't be aligned between prev and next (unkeyed length changes).
- * @param parentPath - Path to the array
- * @param registry - Signal registry to update
- * @param cols - Tracked column property names, if any
- * @returns void
- */
-function bumpAllColumns(
-  parentPath: string,
-  registry: PathSignalRegistry,
-  cols: Set<string> | undefined,
-): void {
-  if (!cols) return
-  for (const prop of cols) {
-    registry.bumpColumn(parentPath, prop)
   }
 }
 
@@ -264,7 +216,7 @@ export function diffAndUpdateSignals(
  * @param next - Next array state
  * @param parentPath - Dot-separated path to this array in the state tree
  * @param registry - Signal registry to update
- * @param meta - Array identity metadata (key field and entity map)
+ * @param keyField - Property that identifies elements
  * @returns void
  */
 function diffArrayByKey(
@@ -272,17 +224,15 @@ function diffArrayByKey(
   next: unknown[],
   parentPath: string,
   registry: PathSignalRegistry,
-  meta: ArrayMeta,
+  keyField: string,
 ): void {
-  const { keyField, entityMap: prevEntityMap } = meta
-
-  const cols = registry.getTrackedColumns(parentPath)
-  const fired = cols && cols.size > 0 ? new Set<string>() : null
-  const structs = registry.getTrackedStructures(parentPath)
+  const rec = registry.getArrayRecord(parentPath)
+  const cols = rec?.columns
+  const fired = cols ? new Set<string>() : null
+  const structs = rec?.structures
 
   // Fast path: same-length arrays with no key shifts.
-  // Only touch changed elements. Update entityMap incrementally instead of rebuilding.
-  // Pure value changes — no structural bumps needed.
+  // Only touch changed elements. Pure value changes — no structural bumps needed.
   if (prev.length === next.length) {
     let usedFastPath = true
     for (let i = 0; i < next.length; i++) {
@@ -296,25 +246,18 @@ function diffArrayByKey(
         break
       }
 
-      // Same key, different content — diff and update entityMap entry
       const identityPath = buildIdentityPath(parentPath, keyField, nextKv)
       if (registry.hasPrefix(identityPath)) {
         diffAndUpdateSignals(prev[i], next[i], identityPath, registry)
       }
       if (fired && cols) {
-        bumpColumnsForElement(prev[i], next[i], parentPath, registry, cols, fired)
+        bumpColumnsForElement(prev[i], next[i], registry, cols, fired)
       }
-      prevEntityMap.set(nextKv, next[i])
     }
     if (usedFastPath) {
       return
     }
     // Fast path failed partway — fall through to full identity diff below.
-    // Restore any partially-updated entityMap entries from prev array.
-    for (let i = 0; i < prev.length; i++) {
-      const kv = getKeyValue(prev[i], keyField)
-      if (kv !== undefined) prevEntityMap.set(kv, prev[i])
-    }
   }
 
   // Full identity-based diff: lengths differ or keys shifted positions.
@@ -327,7 +270,6 @@ function diffArrayByKey(
   }
 
   // If we skipped the entire overlap and next is longer, it's a pure append.
-  // No Map needed — just update entityMap for new tail entries.
   // Overlap is identical, so no value changes are possible — membership
   // change is covered by the `append` structural signal alone.
   if (startIdx === minLen && next.length >= prev.length) {
@@ -337,41 +279,41 @@ function diffArrayByKey(
     for (let i = startIdx; i < next.length; i++) {
       const nextItem = next[i]
       const kv = getKeyValue(nextItem, keyField)
-      if (kv !== undefined) {
-        prevEntityMap.set(kv, nextItem)
-        const identityPath = buildIdentityPath(parentPath, keyField, kv)
-        if (registry.hasPrefix(identityPath)) {
-          diffAndUpdateSignals(undefined, nextItem, identityPath, registry)
-        }
+      const elementPath =
+        kv !== undefined
+          ? buildIdentityPath(parentPath, keyField, kv)
+          : joinPath(parentPath, i)
+      if (registry.hasPrefix(elementPath)) {
+        diffAndUpdateSignals(undefined, nextItem, elementPath, registry)
       }
     }
     return
   }
 
   // If we skipped the entire overlap and prev is longer, it's a pure truncation.
-  // Prune the removed tail entries from entityMap.
   if (startIdx === minLen && prev.length > next.length) {
     if (structs) {
       registry.bumpStructure(parentPath, 'remove')
     }
     for (let i = startIdx; i < prev.length; i++) {
-      const prevItem = prev[i]
-      const kv = getKeyValue(prevItem, keyField)
-      if (kv !== undefined) {
-        prevEntityMap.delete(kv)
-        const identityPath = buildIdentityPath(parentPath, keyField, kv)
-        registry.prune(identityPath)
-      }
+      const kv = getKeyValue(prev[i], keyField)
+      registry.prune(
+        kv !== undefined
+          ? buildIdentityPath(parentPath, keyField, kv)
+          : joinPath(parentPath, i),
+      )
     }
     return
   }
 
-  // General case: build Map only from startIdx onward.
-  const nextEntityMap = new Map<string | number, unknown>()
-  // Carry over skipped prefix entries from prevEntityMap
-  for (let i = 0; i < startIdx; i++) {
-    const kv = getKeyValue(next[i], keyField)
-    if (kv !== undefined) nextEntityMap.set(kv, next[i])
+  // General case: match next elements to prev elements by key.
+  // Keyless elements (no usable key value) are tracked at index paths.
+  const prevByKey = new Map<string | number, unknown>()
+  let prevKeylessFrom = -1
+  for (let i = 0; i < prev.length; i++) {
+    const kv = getKeyValue(prev[i], keyField)
+    if (kv !== undefined) prevByKey.set(kv, prev[i])
+    else if (prevKeylessFrom === -1 && i >= startIdx) prevKeylessFrom = i
   }
 
   // Track every prev key seen in next so removed entities get pruned.
@@ -404,28 +346,23 @@ function diffArrayByKey(
 
     if (kv === undefined) {
       sawUnkeyed = true
-      const childPath = parentPath ? parentPath + '.' + i : String(i)
+      const childPath = joinPath(parentPath, i)
       const prevItem = i < prev.length ? prev[i] : undefined
       if (prevItem !== nextItem) {
         if (registry.hasPrefix(childPath)) {
-          diffAndUpdateSignals(prevItem, nextItem, childPath, registry)
+          // Index-path signals only describe a keyless previous element.
+          const tracked =
+            getKeyValue(prevItem, keyField) === undefined ? prevItem : undefined
+          diffAndUpdateSignals(tracked, nextItem, childPath, registry)
         }
         if (fired && cols) {
-          bumpColumnsForElement(
-            prevItem,
-            nextItem,
-            parentPath,
-            registry,
-            cols,
-            fired,
-          )
+          bumpColumnsForElement(prevItem, nextItem, registry, cols, fired)
         }
       }
       continue
     }
 
-    nextEntityMap.set(kv, nextItem)
-    const prevItem = prevEntityMap.get(kv)
+    const prevItem = prevByKey.get(kv)
     const isSurvivor = prevItem !== undefined
 
     if (isSurvivor) {
@@ -435,10 +372,7 @@ function diffArrayByKey(
         // Subsequence check: survivors must appear in prev in the same
         // relative order. Advance pointer to this key; if we run off the
         // end, order changed.
-        while (
-          pi < prev.length &&
-          getKeyValue(prev[pi], keyField) !== kv
-        ) {
+        while (pi < prev.length && getKeyValue(prev[pi], keyField) !== kv) {
           pi++
         }
         if (pi >= prev.length) {
@@ -465,14 +399,7 @@ function diffArrayByKey(
         diffAndUpdateSignals(prevItem, nextItem, identityPath, registry)
       }
       if (fired && cols) {
-        bumpColumnsForElement(
-          prevItem,
-          nextItem,
-          parentPath,
-          registry,
-          cols,
-          fired,
-        )
+        bumpColumnsForElement(prevItem, nextItem, registry, cols, fired)
       }
     } else {
       if (registry.hasPrefix(identityPath)) {
@@ -481,14 +408,26 @@ function diffArrayByKey(
     }
   }
 
-  for (const [kv] of prevEntityMap) {
+  for (const kv of prevByKey.keys()) {
     if (!seenPrevKeys.has(kv)) {
       const identityPath = buildIdentityPath(parentPath, keyField, kv)
       registry.prune(identityPath)
     }
   }
 
-  meta.entityMap = nextEntityMap
+  // A keyless previous element whose index now holds a keyed element, or
+  // no element, leaves its index path behind.
+  if (prevKeylessFrom !== -1) {
+    for (let i = prevKeylessFrom; i < prev.length; i++) {
+      if (
+        prev[i] !== next[i] &&
+        getKeyValue(prev[i], keyField) === undefined &&
+        (i >= next.length || getKeyValue(next[i], keyField) !== undefined)
+      ) {
+        registry.prune(joinPath(parentPath, i))
+      }
+    }
+  }
 
   if (structs) {
     // Removals: prev suffix elements not matched by a surviving key.
@@ -523,52 +462,46 @@ function diffArrayByIndex(
   parentPath: string,
   registry: PathSignalRegistry,
 ): void {
-  const cols = registry.getTrackedColumns(parentPath)
-  const fired = cols && cols.size > 0 ? new Set<string>() : null
+  const rec = registry.getArrayRecord(parentPath)
+  const cols = rec?.columns
+  const fired = cols ? new Set<string>() : null
 
   if (prev.length !== next.length) {
     // Unkeyed length change: elements can't be aligned between prev and
     // next, so we can't classify the change — fire all structural kinds
     // and all columns (err toward firing).
-    const structs = registry.getTrackedStructures(parentPath)
-    if (structs) {
+    if (rec?.structures) {
       registry.bumpStructure(parentPath, 'append')
       registry.bumpStructure(parentPath, 'insertOrReorder')
       registry.bumpStructure(parentPath, 'remove')
     }
-    bumpAllColumns(parentPath, registry, cols)
+    if (cols) {
+      for (const path of cols.keys()) registry.bumpColumn(path)
+    }
   }
 
   const minLen = Math.min(prev.length, next.length)
   for (let i = 0; i < minLen; i++) {
     if (prev[i] !== next[i]) {
-      const childPath = parentPath ? parentPath + '.' + i : String(i)
+      const childPath = joinPath(parentPath, i)
       if (registry.hasPrefix(childPath)) {
         diffAndUpdateSignals(prev[i], next[i], childPath, registry)
       }
       // Same-length: aligned compare per changed index covers value
       // changes AND swaps (both indexes show ref mismatches).
       if (fired && cols && prev.length === next.length) {
-        bumpColumnsForElement(
-          prev[i],
-          next[i],
-          parentPath,
-          registry,
-          cols,
-          fired,
-        )
+        bumpColumnsForElement(prev[i], next[i], registry, cols, fired)
       }
     }
   }
   for (let i = minLen; i < next.length; i++) {
-    const childPath = parentPath ? parentPath + '.' + i : String(i)
+    const childPath = joinPath(parentPath, i)
     if (registry.hasPrefix(childPath)) {
       diffAndUpdateSignals(undefined, next[i], childPath, registry)
     }
   }
   for (let i = next.length; i < prev.length; i++) {
-    const childPath = parentPath ? parentPath + '.' + i : String(i)
-    registry.prune(childPath)
+    registry.prune(joinPath(parentPath, i))
   }
 }
 
@@ -578,7 +511,6 @@ function diffArrayByIndex(
  * @param next - Next state
  * @param registry - Signal registry to update
  * @param engine - Signal engine for batching
- * @returns void
  */
 export function reconcileState(
   prev: unknown,
@@ -586,6 +518,9 @@ export function reconcileState(
   registry: PathSignalRegistry,
   engine: SignalEngine,
 ): void {
+  if (prev === next) return
+  registry.startReconcile()
+
   engine.batch(() => {
     diffAndUpdateSignals(prev, next, '', registry)
   })

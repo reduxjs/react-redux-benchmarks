@@ -19,6 +19,7 @@ export interface RenderResult {
 
 export interface DispatchStats {
   count: number
+  nestedCount: number
   totalTime: number
   avgTime: number
   maxTime: number
@@ -79,10 +80,21 @@ export interface PageStatsResult {
   wallTime: number
   cpuProfile?: V8CpuProfile
   instrumentationStats?: InstrumentationStatsResult
+  interactionStats?: Record<string, unknown>
+  signalCounters?: Record<string, number>
+  heapProfile?: unknown
+}
+
+const readSignalCounters = (): Record<string, number> | null => {
+  const counters = (
+    globalThis as { __REACT_REDUX_SIGNALS_COUNTERS__?: Record<string, number> }
+  ).__REACT_REDUX_SIGNALS_COUNTERS__
+  return counters ? { ...counters } : null
 }
 
 declare global {
   interface Window {
+    getInteractionStats?: () => Record<string, unknown>
     getDispatchStats: () => DispatchStats
     renderResults: RenderResult[]
   }
@@ -154,7 +166,19 @@ export async function capturePageStats(
   // Optional V8 CPU profiling
   if (enableProfiling) {
     await cdp.send('Profiler.enable')
+    // 100µs sampling (default is 1000µs) for usable line-level positionTicks
+    await cdp.send('Profiler.setSamplingInterval', { interval: 100 })
     await cdp.send('Profiler.start')
+  }
+
+  const heapSampling = process.env.BENCH_HEAP_SAMPLING === '1'
+  if (heapSampling) {
+    await cdp.send('HeapProfiler.enable')
+    await cdp.send('HeapProfiler.startSampling', {
+      samplingInterval: 16384,
+      includeObjectsCollectedByMajorGC: true,
+      includeObjectsCollectedByMinorGC: true,
+    })
   }
 
   await page.goto(url)
@@ -162,6 +186,7 @@ export async function capturePageStats(
   // Snapshot CDP metrics before the measurement window
   const beforeResult = await cdp.send('Performance.getMetrics')
   const before = metricsToMap(beforeResult.metrics as CDPMetricEntry[])
+  const countersBefore = await page.evaluate(readSignalCounters)
 
   const wallStart = performance.now()
 
@@ -175,6 +200,22 @@ export async function capturePageStats(
   const after = metricsToMap(afterResult.metrics as CDPMetricEntry[])
 
   const cdpMetrics = computeMetricsDelta(before, after)
+
+  const countersAfter = await page.evaluate(readSignalCounters)
+  let signalCounters: Record<string, number> | undefined
+  if (countersBefore && countersAfter) {
+    signalCounters = {}
+    for (const key of Object.keys(countersAfter)) {
+      signalCounters[key] = countersAfter[key] - (countersBefore[key] ?? 0)
+    }
+  }
+
+  let heapProfile: unknown
+  if (heapSampling) {
+    const result = await cdp.send('HeapProfiler.stopSampling')
+    heapProfile = result.profile
+    await cdp.send('HeapProfiler.disable')
+  }
 
   // Collect dispatch timing stats from the page
   const dispatchStats: DispatchStats = await page.evaluate(() => {
@@ -205,9 +246,26 @@ export async function capturePageStats(
     }) ?? undefined
   }
 
+  const interactionStats =
+    (await page.evaluate(() =>
+      typeof window.getInteractionStats === 'function'
+        ? window.getInteractionStats()
+        : null,
+    )) ?? undefined
+
   await cdp.detach()
   await page.close()
   await context.close()
 
-  return { cdpMetrics, dispatchStats, reactTimingEntries, wallTime, cpuProfile, instrumentationStats }
+  return {
+    cdpMetrics,
+    dispatchStats,
+    reactTimingEntries,
+    wallTime,
+    cpuProfile,
+    instrumentationStats,
+    interactionStats,
+    signalCounters,
+    heapProfile,
+  }
 }

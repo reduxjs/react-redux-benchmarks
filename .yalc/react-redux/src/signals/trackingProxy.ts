@@ -1,23 +1,19 @@
 import {
-  buildIdentityPath,
   encodePathSegment,
-  findKeyField,
-  getKeyValue,
+  getElementPathKey,
+  joinPath,
+  KEYS_SEED,
+  keysMetaPath,
 } from './arrayKeys'
 import {
   isOverriddenArrayMethod,
   createArrayMethodInterceptor,
 } from './arrayMethodOverrides'
+import { counters } from './counters'
+import { throwStateMutationError } from './mutationError'
 import type { PathSignalRegistry } from './pathSignalRegistry'
-
-function isObjectOrArray(v: unknown): v is object {
-  return v !== null && typeof v === 'object'
-}
-
-function isPlainObject(v: object): boolean {
-  const proto = Object.getPrototypeOf(v)
-  return proto === Object.prototype || proto === null
-}
+import { isObjectOrArray, isPlainObject } from './objects'
+import { registerTrackingProxy, shellDescriptor } from './proxyIdentity'
 
 // Fast check for array-index-like property names ('0', '42', ...).
 // Canonical array index strings always start with a digit; named array
@@ -28,40 +24,26 @@ function isIndexProp(prop: string): boolean {
   return c >= 48 && c <= 57
 }
 
-/**
- * Maps proxy objects to their path keys.
- * Used by useSignalSelector to detect when a selector returns a proxy (object)
- * and explicitly establish a dependency on that object's signal.
- */
-const proxyPathMap = new WeakMap<object, string>()
+// Dev-mode check: how many consecutive memoized re-reads of one primitive
+// path within a single evaluation trigger the "hoist this read" warning.
+const REPEATED_READ_WARN_THRESHOLD = 100
 
-/**
- * Maps tracking proxies back to their raw target objects.
- * Used to unwrap proxy arguments in array methods like includes/indexOf
- * where identity comparison needs to work against raw array elements.
- */
-const proxyTargetMap = new WeakMap<object, object>()
+const repeatedReadWarnings = new WeakMap<PathSignalRegistry, Set<string>>()
 
-/**
- * Maps scan-recorder proxies (used by array method callbacks) to their
- * mutable holders. A recorder proxy is reused across all elements of a
- * scan, reading from `holder.current`. unwrap() consults this map so
- * identity comparisons inside callbacks can be unwrapped correctly.
- */
-const recordingHolders = new WeakMap<object, { current: unknown }>()
-
-/**
- * Register a scan-recorder proxy so unwrap() can resolve it to the
- * element currently being scanned.
- * @param proxy - The recorder proxy passed to array method callbacks
- * @param holder - Mutable holder whose `current` is the raw element
- * @returns void
- */
-export function registerRecordingHolder(
-  proxy: object,
-  holder: { current: unknown },
-): void {
-  recordingHolders.set(proxy, holder)
+function warnRepeatedRead(registry: PathSignalRegistry, pathKey: string) {
+  let warned = repeatedReadWarnings.get(registry)
+  if (!warned) {
+    warned = new Set()
+    repeatedReadWarnings.set(registry, warned)
+  }
+  if (warned.has(pathKey)) return
+  warned.add(pathKey)
+  console.warn(
+    `[react-redux] useSignalSelector: a selector read '${pathKey}' ` +
+      `${REPEATED_READ_WARN_THRESHOLD}+ times in a single evaluation. ` +
+      'Reads through the tracked state proxy cost more than plain property ' +
+      'reads — hoist the value into a local before looping.',
+  )
 }
 
 /**
@@ -77,79 +59,122 @@ export interface LeafObjectTracker {
   accessedObjects: Map<string, object>
   /** Paths that had children accessed (i.e., were traversed, not leaves) */
   traversedPaths: Set<string>
+  /** Plain objects whose keys were enumerated this evaluation, with the
+   *  dependency reads deferred until `finalizeDependencies` decides
+   *  whether they collapse onto the object's own version signal. */
+  enumerated: Map<string, EnumerationRecord>
 }
 
 /**
- * Type for the proxy cache. Exported so the registry can own one.
- * Caches proxies by their target object identity.
- * Since Immer uses structural sharing, unchanged subtrees keep the same
- * object reference across state snapshots — so we can reuse their proxies.
- *
- * KNOWN TRADEOFF: an object aliased at two paths (e.g.
- * `state.selected = state.items[0]`) reuses the proxy created for
- * whichever path was read first, so child reads through the second path
- * register signals under the first path. Per-path proxies would fix the
- * attribution but break identity comparison (`state.selected ===
- * state.items[0]` must hold, and two proxies are never `===`). The alias
- * path itself still gets a version-signal dependency via the leaf-object
- * tracker, so replacing the aliased object re-runs the selector — the
- * misattribution can cause excess re-runs, never missed ones.
+ * Deferred reads for one enumerated object. A spread (`{...obj}`),
+ * `Object.keys(obj).map(k => obj[k])`, `Object.values`, `Object.entries`,
+ * `shallowEqual`, and `JSON.stringify` all call `ownKeys` and then read
+ * every own key. Reading every own value of an immutably updated object
+ * depends on exactly the same thing as the object's identity, so once the
+ * evaluation ends and the reads are known to be complete, one version
+ * signal on the object replaces a signal per key plus the keys-meta
+ * signal. An incomplete enumeration (`Object.keys(obj).length`, or
+ * enumerating and reading a subset) replays the deferred reads instead.
  */
-export type ProxyCache = WeakMap<object, object>
+export interface EnumerationRecord {
+  target: object
+  keysRead: Set<string>
+  leaves: Array<[pathKey: string, value: unknown]>
+  objects: Array<[pathKey: string, value: object]>
+}
 
 /**
- * Get the path key associated with a tracking proxy, or undefined if not a proxy.
- * @param value - The value to check
- * @returns The path string, or undefined if not a tracking proxy
+ * Create an empty tracker for one selector evaluation.
+ * @returns A fresh LeafObjectTracker
  */
-export function getProxyPath(value: unknown): string | undefined {
-  if (value !== null && typeof value === 'object') {
-    return proxyPathMap.get(value)
+export function createLeafTracker(): LeafObjectTracker {
+  return {
+    accessedObjects: new Map(),
+    traversedPaths: new Set(),
+    enumerated: new Map(),
   }
-  return undefined
 }
 
 /**
- * Get the raw target object from a tracking proxy, or the value itself if not a proxy.
- *
- * Use this when you need identity comparison between values that may be
- * tracking proxies. Since `proxy === rawObject` is always `false` in JS,
- * unwrapping both sides allows correct identity checks:
- *
- * ```ts
- * import { unwrap } from 'react-redux/signals'
- *
- * const selector = (state) => {
- *   const current = unwrap(state.current)
- *   return state.items.find(item => item === current)
- * }
- * ```
- *
- * Safe to call on non-proxy values — returns them unchanged.
- *
- * @param value - The value to unwrap (proxy or raw)
- * @returns The raw target object, or the original value if not a tracking proxy
+ * Register the dependencies an evaluation deferred: collapse or replay
+ * each enumerated object, then read version signals for leaf objects
+ * (read but never traversed — identity-only usage). Must run inside the
+ * same reactive computation that ran the selector, after it returned.
+ * @param tracker - The tracker installed for the evaluation
+ * @param registry - Signal registry for dependency tracking
+ * @returns void
  */
-/**
- * Get the raw target of a tracking proxy, or undefined if the value is
- * not a tracking proxy. Unlike unwrap(), this distinguishes "was a
- * proxy" from "was already raw", which the result-untracking walk needs
- * (proxies mark subtree boundaries: everything below a target is raw).
- * @param value - The value to check
- * @returns The raw target, or undefined if not a tracking proxy
- */
-export function getProxyTarget(value: object): object | undefined {
-  return proxyTargetMap.get(value)
-}
-
-export function unwrap<T>(value: T): T {
-  if (value !== null && typeof value === 'object') {
-    const target = proxyTargetMap.get(value as object)
-    if (target !== undefined) return target as T
-    const holder = recordingHolders.get(value as object)
-    if (holder !== undefined) return holder.current as T
+export function finalizeDependencies(
+  tracker: LeafObjectTracker,
+  registry: PathSignalRegistry,
+): void {
+  // Pass 1: decide which enumerations are complete. A collapsed object's
+  // version signal fires on any change beneath it, so every deferred read
+  // under a collapsed ancestor is redundant and gets skipped in pass 2
+  // (JSON.stringify collapses each nested object; only the outermost
+  // needs a signal). Records are checked against ancestors, not order,
+  // because a child can be enumerated before its parent.
+  const collapsed = new Set<string>()
+  for (const [objPath, record] of tracker.enumerated) {
+    tracker.traversedPaths.add(objPath)
+    if (isCompleteEnumeration(record)) {
+      collapsed.add(objPath)
+    }
   }
-  return value
+  const underCollapsed = (path: string): boolean => {
+    for (const c of collapsed) {
+      if (
+        path.length > c.length &&
+        path.startsWith(c) &&
+        path[c.length] === '.'
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // Pass 2: read one version signal per collapsed object; replay the
+  // deferred reads for incomplete enumerations.
+  for (const [objPath, record] of tracker.enumerated) {
+    if (underCollapsed(objPath)) continue
+    if (collapsed.has(objPath)) {
+      registry.getOrCreate(objPath, record.target).get()
+      continue
+    }
+    registry.getOrCreate(keysMetaPath(objPath), KEYS_SEED).get()
+    for (let i = 0; i < record.leaves.length; i++) {
+      const [pathKey, value] = record.leaves[i]
+      registry.getOrCreate(pathKey, value).get()
+    }
+    // These objects were handed out raw, so reads inside them were not
+    // tracked: depend on each one's version signal even if a proxy of it
+    // was traversed elsewhere.
+    for (let i = 0; i < record.objects.length; i++) {
+      const [pathKey, value] = record.objects[i]
+      registry.ensurePrefix(pathKey)
+      registry.getOrCreate(pathKey, value).get()
+    }
+  }
+
+  // Skip the root: its version signal is never fired by diff.
+  for (const [objPath, rawValue] of tracker.accessedObjects) {
+    if (
+      objPath !== '' &&
+      !tracker.traversedPaths.has(objPath) &&
+      !underCollapsed(objPath)
+    ) {
+      registry.getOrCreate(objPath, rawValue).get()
+    }
+  }
+}
+
+function isCompleteEnumeration(record: EnumerationRecord): boolean {
+  const ownKeys = Object.keys(record.target)
+  for (let i = 0; i < ownKeys.length; i++) {
+    if (!record.keysRead.has(ownKeys[i])) return false
+  }
+  return true
 }
 
 /**
@@ -163,40 +188,96 @@ export function unwrap<T>(value: T): T {
  * that mirrors the real state's structure. This avoids the ES Proxy invariant
  * that forbids returning different values for non-configurable properties.
  * The proxy reads actual values from the real frozen state object.
+ * Because the shell is extensible, `Object.isFrozen(proxy)` returns false
+ * even when the state is frozen; `unwrap` it to check the state itself.
  *
- * Child proxies are cached within a single evaluation to avoid duplicates.
+ * Child proxies are cached in `registry.evaluation.proxyCache`, keyed by
+ * target identity. The cache persists across evaluations and dispatches,
+ * so an unchanged subtree yields the same proxy object every time —
+ * selector results built from those proxies stay referentially equal. The
+ * root proxy is the exception: it is created fresh on every call so that
+ * caches keyed on the state argument cannot skip the selector body.
+ *
+ * Leaf-object and enumeration bookkeeping goes to
+ * `registry.evaluation.tracker`, which the caller sets for the duration
+ * of one evaluation.
  * @param target - The frozen state object to wrap
  * @param parentPath - Dot-separated path to this object in the state tree
  * @param registry - Signal registry for dependency tracking
- * @param cache - Proxy cache for deduplication
- * @param leafTracker - Optional tracker for detecting leaf object accesses.
- *   When provided, it becomes the ACTIVE tracker for the registry: all
- *   proxy traps (including those of previously cached proxies) record
- *   into it until another evaluation installs a different tracker.
  * @returns A tracking proxy wrapping the target
  */
 export function createTrackingProxy<T extends object>(
   target: T,
   parentPath: string,
   registry: PathSignalRegistry,
-  cache: ProxyCache,
-  leafTracker?: LeafObjectTracker,
 ): T {
-  // Install the tracker for this evaluation. Traps read the holder at
-  // access time instead of closing over a tracker, so proxies cached by
-  // an earlier evaluation record into the current evaluation's tracker.
-  if (leafTracker !== undefined) {
-    registry.leafTrackerHolder.current = leafTracker
+  const evaluation = registry.evaluation
+  const cache = evaluation.proxyCache
+
+  // The root proxy is never cached: every evaluation gets a fresh one.
+  // Memoized selectors (Reselect's argsMemoize, WeakMap caches keyed on
+  // the state argument) short-circuit when handed an argument they have
+  // seen before, and a short-circuited call reads no state properties, so
+  // the evaluation would record no dependencies. A fresh root defeats
+  // that cache every time. Result functions stay memoized because their
+  // inputs are child proxies, which ARE cached by target identity.
+  const isRoot = parentPath === ''
+  if (isRoot) {
+    evaluation.epoch++
+  } else {
+    // A cached proxy records reads under the path it was created at. If the
+    // target now sits at another path (an unkeyed array element that moved),
+    // reads must land on the new path, so a proxy last used in an earlier
+    // evaluation is replaced. Within one evaluation the first path wins, so
+    // an object aliased at two paths keeps a single identity.
+    const cached = cache.get(target)
+    if (cached) {
+      if (cached.path === parentPath || cached.epoch === evaluation.epoch) {
+        cached.epoch = evaluation.epoch
+        return cached.proxy as T
+      }
+    }
   }
 
-  // Check proxy cache — reuse proxy if we've already wrapped this exact object
-  const cached = cache.get(target)
-  if (cached) return cached as T
+  // Last-read memo for primitive leaves. Within one evaluation a repeated
+  // read of the same prop is idempotent: state is immutable so the value
+  // cannot change, the signal dependency is already linked, and the leaf
+  // tracker already marked this object as traversed. Selectors that loop
+  // over a collection while comparing against one proxied field
+  // (`items.filter(i => i.ownerId === user.id)`) hit this path once per
+  // element, so skipping the path-key/registry/signal lookups matters.
+  // The memo is scoped by the evaluation epoch: cached proxies outlive the
+  // evaluation that created them, and a stale hit on a later evaluation
+  // would silently drop the dependency.
+  if (counters !== null) {
+    if (isRoot) counters.rootProxies++
+    else counters.childProxies++
+  }
+
+  let lastEpoch = -1
+  let lastProp: string | undefined
+  let lastValue: unknown
+  let repeatCount = 0
+
+  // The enumeration record for this object is created by this proxy's own
+  // ownKeys trap, so the get trap can find it with an epoch compare instead
+  // of a Map lookup per read. Element scans over non-enumerated objects are
+  // the hot path and must not pay for the lookup.
+  let enumEpoch = -1
+  let enumRecord: EnumerationRecord | undefined
+  const currentEnumeration = () =>
+    enumEpoch === evaluation.epoch ? enumRecord : undefined
+
+  // Index reads of keyed elements subscribe to this array's position
+  // signals once per evaluation.
+  let positionEpoch = -1
 
   // Use an unfrozen shell as the proxy target to avoid ES Proxy invariant
   // violations with frozen objects. The shell copies the target's prototype
   // so that Array.isArray, instanceof, etc. work correctly.
-  const shell = Array.isArray(target) ? [] : Object.create(Object.getPrototypeOf(target))
+  const shell = Array.isArray(target)
+    ? []
+    : Object.create(Object.getPrototypeOf(target))
 
   // Per-proxy cache of prop -> full path string. parentPath is fixed for
   // this proxy's lifetime, so path keys are stable. Reusing the same
@@ -205,12 +286,14 @@ export function createTrackingProxy<T extends object>(
   // Property keys are encoded so reserved path characters in state keys
   // (dots in RTKQ cache keys, literal '@@keys', etc.) can't collide with
   // other paths or meta segments. The cache amortizes the encoding.
-  const pathKeyCache = new Map<string, string>()
+  // Root proxies are not reused, so they share the registry's cache.
+  const pathKeyCache = isRoot
+    ? evaluation.rootPathKeyCache
+    : new Map<string, string>()
   function getPathKey(prop: string): string {
     let key = pathKeyCache.get(prop)
     if (key === undefined) {
-      const segment = encodePathSegment(prop)
-      key = parentPath ? parentPath + '.' + segment : segment
+      key = joinPath(parentPath, encodePathSegment(prop))
       pathKeyCache.set(prop, key)
     }
     return key
@@ -221,8 +304,21 @@ export function createTrackingProxy<T extends object>(
       // Symbols: read from actual target (iterator protocol, toStringTag, etc.)
       if (typeof prop === 'symbol') return Reflect.get(target, prop)
 
+      if (prop === lastProp && evaluation.epoch === lastEpoch) {
+        // A repeat read still counts toward a complete enumeration (a
+        // field read directly and then again via a spread). The first
+        // read already registered whatever dependency it needed.
+        currentEnumeration()?.keysRead.add(prop)
+        if (process.env.NODE_ENV !== 'production') {
+          if (++repeatCount === REPEATED_READ_WARN_THRESHOLD) {
+            warnRepeatedRead(registry, getPathKey(prop))
+          }
+        }
+        return lastValue
+      }
+
       const value = (target as Record<string, unknown>)[prop]
-      const leafTracker = registry.leafTrackerHolder.current
+      const leafTracker = evaluation.tracker
 
       // Functions: intercept array methods to avoid per-element proxy creation
       if (typeof value === 'function') {
@@ -234,7 +330,12 @@ export function createTrackingProxy<T extends object>(
           if (leafTracker) {
             leafTracker.traversedPaths.add(parentPath)
           }
-          return createArrayMethodInterceptor(target, proxy, prop as string, registry, parentPath)
+          return createArrayMethodInterceptor(
+            target,
+            prop as string,
+            registry,
+            parentPath,
+          )
         }
         return value
       }
@@ -267,24 +368,26 @@ export function createTrackingProxy<T extends object>(
       let pathKey = getPathKey(prop as string)
 
       if (isObjectOrArray(value)) {
-        // For array element access: check if parent array has identity-based tracking.
-        // If so, use the identity path (items.{id:42}) instead of index path (items.0).
-        if (Array.isArray(target) && !Array.isArray(value) && !isNaN(Number(prop))) {
-          let meta = registry.getArrayMeta(parentPath)
-          if (!meta) {
-            // First time accessing this array's elements — try to detect key field
-            const keyField = findKeyField(value)
-            if (keyField) {
-              meta = { keyField, entityMap: new Map() }
-              registry.setArrayMeta(parentPath, meta)
-            }
+        // Array elements use the identity path (items.{id:42}) when the
+        // array has a key field, so signals survive reorders.
+        if (Array.isArray(target) && isIndexProp(prop as string)) {
+          const elementPath = getElementPathKey(
+            registry,
+            parentPath,
+            prop,
+            value,
+          )
+          // The identity path follows the element, not the index. A read
+          // of `items[0]` must also re-run when a different element lands
+          // at index 0, which only happens on a reorder, a middle insert,
+          // or a removal. Append and in-place updates keep every index
+          // pointing at the same key.
+          if (elementPath !== pathKey && positionEpoch !== evaluation.epoch) {
+            positionEpoch = evaluation.epoch
+            registry.trackStructure(parentPath, 'insertOrReorder').get()
+            registry.trackStructure(parentPath, 'remove').get()
           }
-          if (meta) {
-            const kv = getKeyValue(value, meta.keyField)
-            if (kv !== undefined) {
-              pathKey = buildIdentityPath(parentPath, meta.keyField, kv)
-            }
-          }
+          pathKey = elementPath
         }
 
         // Non-plain objects (Date, Map, Set, class instances): return the
@@ -293,44 +396,67 @@ export function createTrackingProxy<T extends object>(
         // ("this is not a Date object"), and the diff can't recurse into
         // them anyway. Reading the version signal here means a ref swap
         // at this path re-runs the selector.
-        if (!Array.isArray(value) && !isPlainObject(value as object)) {
+        if (!Array.isArray(value) && !isPlainObject(value)) {
           if (leafTracker) {
             leafTracker.traversedPaths.add(parentPath)
+            // Counts toward a complete enumeration; the reference read
+            // stays immediate and is simply redundant if it collapses.
+            currentEnumeration()?.keysRead.add(prop as string)
           }
           registry.getOrCreate(pathKey, value).get()
           return value
         }
+
+        // Enumeration in progress on this object: its values are handed
+        // out raw, as in the probe tier, and finalizeDependencies registers
+        // either the object's version signal or each value's.
+        const enumeration = currentEnumeration()
+        if (enumeration !== undefined) {
+          if (!enumeration.keysRead.has(prop as string)) {
+            enumeration.keysRead.add(prop as string)
+            enumeration.objects.push([pathKey, value as object])
+          }
+          return value
+        }
+
+        // Return cached child proxy (createTrackingProxy checks cache internally).
+        const childProxy = createTrackingProxy(
+          value as object,
+          pathKey,
+          registry,
+        )
 
         // Register in prefix index (for hasPrefix/diff tracking) but DON'T
         // create a signal. This avoids allocating signals for intermediate
         // objects that are only traversed, not read as terminal values.
         registry.ensurePrefix(pathKey)
 
-        // Mark parent as traversed (it has children being accessed)
         if (leafTracker) {
+          // Mark parent as traversed (it has children being accessed)
           leafTracker.traversedPaths.add(parentPath)
-        }
-
-        // Return cached child proxy (createTrackingProxy checks cache internally).
-        // No tracker argument: the trap already reads the registry's
-        // active-tracker holder, which this evaluation installed.
-        const childProxy = createTrackingProxy(
-          value as object,
-          pathKey,
-          registry,
-          cache,
-        )
-
-        // Track this object access — may be a leaf (identity-only usage)
-        if (leafTracker) {
+          // Track this object access — may be a leaf (identity-only usage)
           leafTracker.accessedObjects.set(pathKey, value as object)
         }
 
         return childProxy
       }
 
-      // Mark parent as traversed (it has children being accessed)
       if (leafTracker) {
+        // Enumeration in progress on this object: defer the leaf read to
+        // finalizeDependencies.
+        const enumeration = currentEnumeration()
+        if (enumeration !== undefined) {
+          if (!enumeration.keysRead.has(prop as string)) {
+            enumeration.keysRead.add(prop as string)
+            enumeration.leaves.push([pathKey, value])
+          }
+          lastEpoch = evaluation.epoch
+          lastProp = prop as string
+          lastValue = value
+          repeatCount = 0
+          return value
+        }
+        // Mark parent as traversed (it has children being accessed)
         leafTracker.traversedPaths.add(parentPath)
       }
 
@@ -343,36 +469,61 @@ export function createTrackingProxy<T extends object>(
       // covered by diff's added-key handling firing the leaf path.
       registry.getOrCreate(pathKey, value).get()
 
-      // Return the actual value
+      lastEpoch = evaluation.epoch
+      lastProp = prop as string
+      lastValue = value
+      repeatCount = 0
+
       return value
     },
 
-    // Track when selectors iterate keys (Object.keys, for...in, .map, .filter, etc.)
-    // Built raw (NOT via getPathKey): '@@keys' is a meta segment, and
-    // getPathKey would %-escape its '@'s like a state key's.
+    // Track when selectors iterate keys (Object.keys, for...in, spread, etc.)
     ownKeys(_obj) {
-      const keysPath = parentPath ? parentPath + '.@@keys' : '@@keys'
-      registry.getOrCreate(keysPath, Reflect.ownKeys(target)).get()
+      const leafTracker = evaluation.tracker
+      // Plain non-root objects defer: if every own key gets read before
+      // the evaluation ends, one version signal on the object covers the
+      // keys and all the values. Arrays already collapse primitive element
+      // reads onto the array's version signal, and the root's version
+      // signal is never fired by diff, so both keep the immediate read.
+      if (leafTracker && !isRoot && !Array.isArray(target)) {
+        let record = leafTracker.enumerated.get(parentPath)
+        if (record === undefined) {
+          record = { target, keysRead: new Set(), leaves: [], objects: [] }
+          leafTracker.enumerated.set(parentPath, record)
+        }
+        enumRecord = record
+        enumEpoch = evaluation.epoch
+      } else {
+        registry.getOrCreate(keysMetaPath(parentPath), KEYS_SEED).get()
+      }
       return Reflect.ownKeys(target)
     },
 
     // Track has() checks for conditional property access (e.g., 'key' in obj)
     has(_obj, prop) {
       if (typeof prop === 'symbol') return Reflect.has(target, prop)
+      // An index check on an array depends on the array's length. Keyed
+      // arrays track elements at identity paths, so the diff never fires
+      // their index paths.
+      if (Array.isArray(target) && isIndexProp(prop)) {
+        registry
+          .getOrCreate(joinPath(parentPath, 'length'), target.length)
+          .get()
+        return Reflect.has(target, prop)
+      }
       const pathKey = getPathKey(prop as string)
-      registry.getOrCreate(pathKey, (target as Record<string, unknown>)[prop]).get()
+      const value = (target as Record<string, unknown>)[prop]
+      registry.getOrCreate(pathKey, value).get()
+      // Adding or removing a key that holds undefined leaves the value
+      // signal unchanged; only the key signal fires.
+      if (value === undefined) {
+        registry.getOrCreate(keysMetaPath(parentPath), KEYS_SEED).get()
+      }
       return Reflect.has(target, prop)
     },
 
-    // Delegate to real target for property descriptors
     getOwnPropertyDescriptor(_obj, prop) {
-      const desc = Object.getOwnPropertyDescriptor(target, prop)
-      if (desc) {
-        // Mark as configurable so the proxy can return different values
-        // (our proxy may return child proxies for object properties)
-        return { ...desc, configurable: true }
-      }
-      return desc
+      return shellDescriptor(target, prop)
     },
 
     // Report the real target's prototype
@@ -380,24 +531,26 @@ export function createTrackingProxy<T extends object>(
       return Object.getPrototypeOf(target)
     },
 
-    // Report the real target's extensibility
-    isExtensible(_obj) {
-      return Object.isExtensible(target)
-    },
-
     // Prevent mutation
-    set() {
-      return false
+    set(_obj, prop) {
+      throwStateMutationError('set', String(prop))
     },
-    deleteProperty() {
-      return false
+    deleteProperty(_obj, prop) {
+      throwStateMutationError('delete', String(prop))
+    },
+    defineProperty(_obj, prop) {
+      throwStateMutationError('defineProperty', String(prop))
+    },
+    setPrototypeOf() {
+      throwStateMutationError('setPrototypeOf', '')
     },
   }) as T
 
   // Cache by target identity — unchanged Immer subtrees reuse same proxy
-  cache.set(target, proxy)
-  proxyPathMap.set(proxy as object, parentPath)
-  proxyTargetMap.set(proxy as object, target)
+  if (!isRoot) {
+    cache.set(target, { proxy, path: parentPath, epoch: evaluation.epoch })
+  }
+  registerTrackingProxy(proxy as object, target, parentPath)
 
   return proxy
 }

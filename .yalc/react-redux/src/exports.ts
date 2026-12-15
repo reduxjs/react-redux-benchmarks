@@ -7,9 +7,15 @@ export type {
 
 import shallowEqual from './utils/shallowEqual'
 
-// import Provider from './components/Provider'
+import Provider from './components/Provider'
 import { defaultNoopBatch } from './utils/batch'
-import { SignalProvider, useSignalSelector, unwrap } from './signals'
+import {
+  SignalProvider,
+  createSignalSelectorHook,
+  useSignalSelector,
+  unwrap,
+} from './signals'
+export type { SignalProviderProps, UseSignalSelector } from './signals'
 
 export { ReactReduxContext } from './components/Context'
 export type { ReactReduxContextValue } from './components/Context'
@@ -33,7 +39,7 @@ export type {
 export { createDispatchHook, useDispatch } from './hooks/useDispatch'
 export type { UseDispatch } from './hooks/useDispatch'
 
-export { createSelectorHook /*, useSelector*/ } from './hooks/useSelector'
+export { createSelectorHook, useSelector } from './hooks/useSelector'
 export type { UseSelector } from './hooks/useSelector'
 
 export { createStoreHook, useStore } from './hooks/useStore'
@@ -49,16 +55,14 @@ export * from './types'
  */
 const batch = defaultNoopBatch
 
-export const Provider = SignalProvider
-export const useSelector = useSignalSelector
-
 export {
-  // Provider,
+  Provider,
   batch,
   connect,
   legacy_connect,
   shallowEqual,
   SignalProvider,
+  createSignalSelectorHook,
   unwrap,
   useSignalSelector,
 }
