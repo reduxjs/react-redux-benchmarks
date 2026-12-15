@@ -62,10 +62,15 @@ try {
           continue
         }
         const json = JSON.parse(text.slice(start))
+        const result = json[scenario]?.[version]
+        if (!result) {
+          console.error(`MISSING ${scenario} ${version} r${r} (not built?)`)
+          continue
+        }
         const tag = `${scenario}_${version}_r${r}`
         fs.writeFileSync(
           path.join(outDir, `${tag}.json`),
-          JSON.stringify(json[scenario][version], null, 2),
+          JSON.stringify(result, null, 2),
         )
         const prof = path.join(W, 'profiles', `${scenario}_${version}.cpuprofile`)
         if (fs.existsSync(prof)) fs.copyFileSync(prof, path.join(outDir, `${tag}.cpuprofile`))

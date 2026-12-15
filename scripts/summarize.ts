@@ -4,8 +4,8 @@
 // Default versions: every version found, sorted.
 //
 // "cycle ms" is the measured interaction time per switch: the sum of
-// mean * count over every interaction series, divided by the number of
-// switches. "script ms/switch" divides CDP script time by switches, so it
+// mean * count over every interaction series except `seq:total:*`, divided
+// by the number of `switch:` and `seq:switch:` samples. "script ms/switch" divides CDP script time by switches, so it
 // includes setup and idle-time work.
 import fs from 'fs'
 import path from 'path'
@@ -33,13 +33,17 @@ const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
 const range = (xs: number[]) =>
   xs.length > 1 ? `${Math.min(...xs).toFixed(1)}–${Math.max(...xs).toFixed(1)}` : ''
 
+const isSwitch = (n: string) => n.startsWith('switch:') || n.startsWith('seq:switch:')
 const switches = (r: Run) =>
   Object.entries(r.interactions ?? {})
-    .filter(([n]) => n.startsWith('switch:'))
+    .filter(([n]) => isSwitch(n))
     .reduce((t, [, s]) => t + s.count, 0)
+// `seq:total:*` is the sum of the sequence step series, so it is left out to
+// count each switch cycle once.
 const cycleMs = (r: Run) =>
-  Object.values(r.interactions ?? {}).reduce((t, s) => t + s.mean * s.count, 0) /
-  switches(r)
+  Object.entries(r.interactions ?? {})
+    .filter(([n]) => !n.startsWith('seq:total:'))
+    .reduce((t, [, s]) => t + s.mean * s.count, 0) / switches(r)
 
 const scenarios = [...new Set([...groups.keys()].map((k) => k.split('|')[0]))].sort()
 for (const scenario of scenarios) {
