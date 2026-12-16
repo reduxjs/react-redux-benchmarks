@@ -14,6 +14,8 @@ const [dir, ...requested] = process.argv.slice(2)
 type Series = { count: number; mean: number; p50: number; p95: number }
 type Run = {
   cdp: { scriptDuration: number; taskDuration: number }
+  dispatch: { count: number }
+  profiledJs?: number
   wallTime: number
   interactions?: Record<string, Series>
 }
@@ -69,6 +71,16 @@ for (const scenario of scenarios) {
   const perSec = (r: Run, v: number) => (v / r.wallTime) * 1000
   push('script ms/s', (r) => perSec(r, r.cdp.scriptDuration))
   push('task ms/s', (r) => perSec(r, r.cdp.taskDuration))
+  // Per dispatch, so arms that complete different numbers of dispatches in
+  // the window compare fairly. `JS+GC` is CPU-profile JS+GC time (see
+  // computeProfiledJs in runBenchmarks.ts), which counts work in promise
+  // continuations that CDP script time misses.
+  push('JS+GC ms/dispatch', (r) =>
+    r.profiledJs === undefined ? undefined : r.profiledJs / r.dispatch.count,
+  )
+  push('script ms/dispatch', (r) => r.cdp.scriptDuration / r.dispatch.count)
+  push('task ms/dispatch', (r) => r.cdp.taskDuration / r.dispatch.count)
+  push('dispatches', (r) => r.dispatch.count)
   push('switches', (r) => switches(r))
   push('cycle ms', cycleMs)
   push('script ms/switch', (r) => r.cdp.scriptDuration / switches(r))

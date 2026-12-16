@@ -45,9 +45,21 @@ const nextMacrotask = () =>
     channel.port2.postMessage(null)
   })
 
+// The use-store arm sets this to wait for the transition's commit before the
+// trailing macrotask. Without it a transition render that yields to the
+// scheduler would land after the sample closes and be undercounted.
+let waitForCommit: (() => Promise<boolean>) | null = null
+let missedCommits = 0
+export function setCommitWaiter(fn: () => Promise<boolean>) {
+  waitForCommit = fn
+}
+
 export async function finishInteraction(): Promise<number> {
   const interaction = current
   if (!interaction) return 0
+  if (waitForCommit && interaction.commit === null) {
+    if (!(await waitForCommit())) missedCommits++
+  }
   await Promise.resolve()
   await nextMacrotask()
   const total = performance.now() - interaction.start
@@ -92,6 +104,12 @@ export function getInteractionStats(): Record<string, InteractionSeriesStats> {
         ? commits.reduce((a, b) => a + b, 0) / commits.length
         : null,
       commitP50: commits.length ? pct(commits, 50) : null,
+    }
+  }
+  if (missedCommits > 0) {
+    out['(no commit within 2s)'] = {
+      count: missedCommits, mean: 0, p50: 0, p95: 0, max: 0,
+      commitMean: null, commitP50: null,
     }
   }
   return out

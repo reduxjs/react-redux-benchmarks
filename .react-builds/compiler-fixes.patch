@@ -1,0 +1,1065 @@
+diff --git a/compiler/packages/babel-plugin-react-compiler/docs/passes/36-outlineJSX.md b/compiler/packages/babel-plugin-react-compiler/docs/passes/36-outlineJSX.md
+index 4131d38aef..4b5a3ec8ea 100644
+--- a/compiler/packages/babel-plugin-react-compiler/docs/passes/36-outlineJSX.md
++++ b/compiler/packages/babel-plugin-react-compiler/docs/passes/36-outlineJSX.md
+@@ -104,6 +104,26 @@ export function outlineJSX(fn: HIRFunction): void {
+ }
+ ```
+ 
++## What Gets Outlined
++
++The pass groups each callback's JSX into trees (an element and the JSX
++children nested in it) and outlines a tree when:
++
++- it has two or more elements, or it is a single element whose tag is a
++  component (`<Row item={item} />`). A single host element (`<div>`) is left
++  in place: its own memo cache would save nothing and adds a component per
++  item.
++- the callback is not the component itself (top-level returns are skipped).
++- every component tag in the tree is bound at module scope
++  (`Environment.isModuleScopeGlobal`), because the outlined component is
++  emitted at module scope. A component declared inside another function can
++  use tags from that function's scope; those trees stay in place.
++
++The rewrite in each block matches instructions by their own `InstructionId`.
++Ids are numbered across the whole function, so JSX in any block (for example
++after an optional chain like `items[i - 1]?.id`) is rewritten, not only JSX
++in the entry block.
++
+ ## Edge Cases
+ 
+ ### Context Captures
+diff --git a/compiler/packages/babel-plugin-react-compiler/docs/passes/37-outlineFunctions.md b/compiler/packages/babel-plugin-react-compiler/docs/passes/37-outlineFunctions.md
+index edead728ea..d5e35f45d5 100644
+--- a/compiler/packages/babel-plugin-react-compiler/docs/passes/37-outlineFunctions.md
++++ b/compiler/packages/babel-plugin-react-compiler/docs/passes/37-outlineFunctions.md
+@@ -13,6 +13,7 @@ A function with no captured context is completely self-contained - it only uses
+ - Functions must have `context.length === 0` (no captured variables)
+ - Functions must be anonymous (no `id` property)
+ - Functions must not be FBT macro operands (tracked by `fbtOperands` parameter)
++- Every global the function loads (including in nested functions) must be bound at module scope or not bound at all (`Environment.isModuleScopeGlobal`). A component declared inside another function sees that function's bindings as globals with `context.length === 0`; outlining a callback that uses them would move it out of their scope
+ - Functions must not carry an opt-out directive (`'use no memo'` / `'use no forget'`); opted-out functions are also not recursed into, so their inner functions are never outlined
+ 
+ ## Output Guarantees
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/HIR/Environment.ts b/compiler/packages/babel-plugin-react-compiler/src/HIR/Environment.ts
+index 94e3045daa..2858774b57 100644
+--- a/compiler/packages/babel-plugin-react-compiler/src/HIR/Environment.ts
++++ b/compiler/packages/babel-plugin-react-compiler/src/HIR/Environment.ts
+@@ -794,6 +794,18 @@ export class Environment {
+     return isShadowed;
+   }
+ 
++  /**
++   * Whether `name`, loaded as a global (LoadGlobal) in the compiled function,
++   * is bound at program scope or not bound at all. A component declared inside
++   * another function loads bindings from that function's scope the same way
++   * as module locals, so code outlined to module scope must not reference
++   * them: there they are undefined.
++   */
++  isModuleScopeGlobal(name: string): boolean {
++    const binding = this.parentFunction.scope.parent?.getBinding(name);
++    return binding == null || binding.scope.path.isProgram();
++  }
++
+   isHoistedIdentifier(node: t.Identifier): boolean {
+     return this.#hoistedIdentifiers.has(node);
+   }
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineFunctions.ts b/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineFunctions.ts
+index e0d98c27b5..9d0253ec90 100644
+--- a/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineFunctions.ts
++++ b/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineFunctions.ts
+@@ -8,6 +8,34 @@
+ import {OPT_OUT_DIRECTIVES} from '../Entrypoint';
+ import {HIRFunction, IdentifierId} from '../HIR';
+ 
++/**
++ * A function is moved to module scope, so every global it loads, including in
++ * nested functions, has to be bound there. A component declared inside
++ * another function sees that function's bindings as globals too.
++ */
++function loadsOnlyModuleScopeGlobals(fn: HIRFunction): boolean {
++  for (const [, block] of fn.body.blocks) {
++    for (const {value} of block.instructions) {
++      if (
++        value.kind === 'LoadGlobal' &&
++        (value.binding.kind === 'ModuleLocal' ||
++          value.binding.kind === 'Global') &&
++        !fn.env.isModuleScopeGlobal(value.binding.name)
++      ) {
++        return false;
++      }
++      if (
++        (value.kind === 'FunctionExpression' ||
++          value.kind === 'ObjectMethod') &&
++        !loadsOnlyModuleScopeGlobals(value.loweredFunc.func)
++      ) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ export function outlineFunctions(
+   fn: HIRFunction,
+   fbtOperands: Set<IdentifierId>,
+@@ -35,7 +63,8 @@ export function outlineFunctions(
+         value.loweredFunc.func.context.length === 0 &&
+         // TODO: handle outlining named functions
+         value.loweredFunc.func.id === null &&
+-        !fbtOperands.has(lvalue.identifier.id)
++        !fbtOperands.has(lvalue.identifier.id) &&
++        loadsOnlyModuleScopeGlobals(value.loweredFunc.func)
+       ) {
+         const loweredFunc = value.loweredFunc.func;
+ 
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineJsx.ts b/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineJsx.ts
+index c1f993017f..daaf0d93bf 100644
+--- a/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineJsx.ts
++++ b/compiler/packages/babel-plugin-react-compiler/src/Optimization/OutlineJsx.ts
+@@ -59,7 +59,20 @@ function outlineJsxImpl(
+     state: State,
+     rewriteInstr: Map<InstructionId, Array<Instruction>>,
+   ): void {
+-    if (state.jsx.length <= 1) {
++    if (state.jsx.length === 0) {
++      return;
++    }
++    /*
++     * A lone host element (`<div>`) gains nothing from its own memo cache and
++     * would cost an extra component per item. A lone component element
++     * (`<Row item={item} />`) is the common list case: outlining it gives each
++     * item its own cache, so an unchanged item returns the same element and
++     * `Row` bails out instead of re-rendering.
++     */
++    if (
++      state.jsx.length === 1 &&
++      state.jsx[0].value.tag.kind !== 'Identifier'
++    ) {
+       return;
+     }
+     const result = process(
+@@ -164,8 +177,13 @@ function outlineJsxImpl(
+     if (rewriteInstr.size > 0) {
+       const newInstrs = [];
+       for (let i = 0; i < block.instructions.length; i++) {
+-        // InstructionId's are one-indexed, so add one to account for them.
+-        const id = i + 1;
++        /*
++         * Instruction ids are numbered across the whole function, not per
++         * block, so match on the instruction's own id. Using its index here
++         * only worked in the entry block: JSX after any branch (for example
++         * `items[i - 1]?.id`) was outlined but never rewritten.
++         */
++        const id = block.instructions[i].id;
+         if (rewriteInstr.has(id)) {
+           const instrs = rewriteInstr.get(id);
+           newInstrs.push(...instrs);
+@@ -340,7 +358,7 @@ function emitOutlinedFn(
+   instructions.push(destructurePropsInstr);
+ 
+   const updatedJsxInstructions = emitUpdatedJsx(jsx, oldToNewProps);
+-  const loadGlobalInstrs = emitLoadGlobals(jsx, globals);
++  const loadGlobalInstrs = emitLoadGlobals(env, jsx, globals);
+   if (!loadGlobalInstrs) {
+     return null;
+   }
+@@ -386,6 +404,7 @@ function emitOutlinedFn(
+ }
+ 
+ function emitLoadGlobals(
++  env: Environment,
+   jsx: Array<JsxInstruction>,
+   globals: LoadGlobalMap,
+ ): Array<Instruction> | null {
+@@ -397,6 +416,17 @@ function emitLoadGlobals(
+       if (!loadGlobalInstr) {
+         return null;
+       }
++      /*
++       * The outlined component is emitted at module scope, so its tags must
++       * be bound there (see Environment.isModuleScopeGlobal).
++       */
++      const {binding} = loadGlobalInstr.value;
++      if (
++        (binding.kind === 'ModuleLocal' || binding.kind === 'Global') &&
++        !env.isModuleScopeGlobal(binding.name)
++      ) {
++        return null;
++      }
+       instructions.push(loadGlobalInstr);
+     }
+   }
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.expect.md b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.expect.md
+new file mode 100644
+index 0000000000..6f86bfa461
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.expect.md
+@@ -0,0 +1,175 @@
++
++## Input
++
++```javascript
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map((message, i) => (
++        <Bar key={message.id} x={x}>
++          <Baz prev={messages[i - 1]?.authorId} message={message} />
++        </Bar>
++      ))}
++    </>
++  );
++}
++
++function Bar({x, children}) {
++  return (
++    <>
++      {x}
++      {children}
++    </>
++  );
++}
++
++function Baz({prev, message}) {
++  return (
++    <>
++      {prev}
++      {message.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, authorId: 'a', text: 'one'},
++        {id: 2, authorId: 'b', text: 'two'},
++      ],
++    },
++  ],
++};
++
++```
++
++## Code
++
++```javascript
++import { c as _c } from "react/compiler-runtime"; // @enableJsxOutlining
++function Component(t0) {
++  const $ = _c(5);
++  const { messages } = t0;
++  const x = useX();
++  let t1;
++  if ($[0] !== messages || $[1] !== x) {
++    t1 = messages.map((message, i) => {
++      const T0 = _temp;
++      return (
++        <T0
++          prev={messages[i - 1]?.authorId}
++          message={message}
++          key={message.id}
++          x={x}
++        />
++      );
++    });
++    $[0] = messages;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  let t2;
++  if ($[3] !== t1) {
++    t2 = <>{t1}</>;
++    $[3] = t1;
++    $[4] = t2;
++  } else {
++    t2 = $[4];
++  }
++  return t2;
++}
++function _temp(t0) {
++  const $ = _c(6);
++  const { prev: prev, message: message, x: x } = t0;
++  let t1;
++  if ($[0] !== message || $[1] !== prev) {
++    t1 = <Baz prev={prev} message={message} />;
++    $[0] = message;
++    $[1] = prev;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  let t2;
++  if ($[3] !== t1 || $[4] !== x) {
++    t2 = <Bar x={x}>{t1}</Bar>;
++    $[3] = t1;
++    $[4] = x;
++    $[5] = t2;
++  } else {
++    t2 = $[5];
++  }
++  return t2;
++}
++
++function Bar(t0) {
++  const $ = _c(3);
++  const { x, children } = t0;
++  let t1;
++  if ($[0] !== children || $[1] !== x) {
++    t1 = (
++      <>
++        {x}
++        {children}
++      </>
++    );
++    $[0] = children;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  return t1;
++}
++
++function Baz(t0) {
++  const $ = _c(3);
++  const { prev, message } = t0;
++  let t1;
++  if ($[0] !== message.text || $[1] !== prev) {
++    t1 = (
++      <>
++        {prev}
++        {message.text}
++      </>
++    );
++    $[0] = message.text;
++    $[1] = prev;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  return t1;
++}
++
++function useX() {
++  return "x";
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        { id: 1, authorId: "a", text: "one" },
++        { id: 2, authorId: "b", text: "two" },
++      ],
++    },
++  ],
++};
++
++```
++      
++### Eval output
++(kind: ok) xonexatwo
+\ No newline at end of file
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.js b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.js
+new file mode 100644
+index 0000000000..2ddaea1202
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-after-optional-chain.js
+@@ -0,0 +1,47 @@
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map((message, i) => (
++        <Bar key={message.id} x={x}>
++          <Baz prev={messages[i - 1]?.authorId} message={message} />
++        </Bar>
++      ))}
++    </>
++  );
++}
++
++function Bar({x, children}) {
++  return (
++    <>
++      {x}
++      {children}
++    </>
++  );
++}
++
++function Baz({prev, message}) {
++  return (
++    <>
++      {prev}
++      {message.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, authorId: 'a', text: 'one'},
++        {id: 2, authorId: 'b', text: 'two'},
++      ],
++    },
++  ],
++};
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.expect.md b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.expect.md
+new file mode 100644
+index 0000000000..9c6b5a72cf
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.expect.md
+@@ -0,0 +1,140 @@
++
++## Input
++
++```javascript
++// @enableJsxOutlining @compilationMode:"infer"
++// `RowComponent` is a parameter of makeList, not a module binding, so JSX
++// using it must not be outlined to module scope.
++function makeList(RowComponent) {
++  const List = ({items}) => {
++    const x = useX();
++    return (
++      <>
++        {items.map(item => (
++          <div key={item.id}>
++            <RowComponent x={x} item={item} />
++          </div>
++        ))}
++      </>
++    );
++  };
++  return List;
++}
++
++function Row({x, item}) {
++  return (
++    <>
++      {x}
++      {item.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++const List = makeList(Row);
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: List,
++  params: [
++    {
++      items: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
++
++```
++
++## Code
++
++```javascript
++import { c as _c } from "react/compiler-runtime"; // @enableJsxOutlining @compilationMode:"infer"
++// `RowComponent` is a parameter of makeList, not a module binding, so JSX
++// using it must not be outlined to module scope.
++function makeList(RowComponent) {
++  const List = (t0) => {
++    const $ = _c(7);
++    const { items } = t0;
++    const x = useX();
++    let t1;
++    if ($[0] !== items || $[1] !== x) {
++      let t2;
++      if ($[3] !== x) {
++        t2 = (item) => (
++          <div key={item.id}>
++            <RowComponent x={x} item={item} />
++          </div>
++        );
++        $[3] = x;
++        $[4] = t2;
++      } else {
++        t2 = $[4];
++      }
++      t1 = items.map(t2);
++      $[0] = items;
++      $[1] = x;
++      $[2] = t1;
++    } else {
++      t1 = $[2];
++    }
++    let t2;
++    if ($[5] !== t1) {
++      t2 = <>{t1}</>;
++      $[5] = t1;
++      $[6] = t2;
++    } else {
++      t2 = $[6];
++    }
++    return t2;
++  };
++
++  return List;
++}
++
++function Row(t0) {
++  const $ = _c(3);
++  const { x, item } = t0;
++  let t1;
++  if ($[0] !== item.text || $[1] !== x) {
++    t1 = (
++      <>
++        {x}
++        {item.text}
++      </>
++    );
++    $[0] = item.text;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  return t1;
++}
++
++function useX() {
++  return "x";
++}
++
++const List = makeList(Row);
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: List,
++  params: [
++    {
++      items: [
++        { id: 1, text: "one" },
++        { id: 2, text: "two" },
++      ],
++    },
++  ],
++};
++
++```
++      
++### Eval output
++(kind: ok) <div>xone</div><div>xtwo</div>
+\ No newline at end of file
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.js b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.js
+new file mode 100644
+index 0000000000..3912e66e99
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-nested-component-outer-tag.js
+@@ -0,0 +1,45 @@
++// @enableJsxOutlining @compilationMode:"infer"
++// `RowComponent` is a parameter of makeList, not a module binding, so JSX
++// using it must not be outlined to module scope.
++function makeList(RowComponent) {
++  const List = ({items}) => {
++    const x = useX();
++    return (
++      <>
++        {items.map(item => (
++          <div key={item.id}>
++            <RowComponent x={x} item={item} />
++          </div>
++        ))}
++      </>
++    );
++  };
++  return List;
++}
++
++function Row({x, item}) {
++  return (
++    <>
++      {x}
++      {item.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++const List = makeList(Row);
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: List,
++  params: [
++    {
++      items: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.expect.md b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.expect.md
+new file mode 100644
+index 0000000000..da54c603b4
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.expect.md
+@@ -0,0 +1,136 @@
++
++## Input
++
++```javascript
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map(message => (
++        <Row key={message.id} x={x} message={message} />
++      ))}
++    </>
++  );
++}
++
++function Row({x, message}) {
++  return (
++    <>
++      {x}
++      {message.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
++
++```
++
++## Code
++
++```javascript
++import { c as _c } from "react/compiler-runtime"; // @enableJsxOutlining
++function Component(t0) {
++  const $ = _c(7);
++  const { messages } = t0;
++  const x = useX();
++  let t1;
++  if ($[0] !== messages || $[1] !== x) {
++    let t2;
++    if ($[3] !== x) {
++      t2 = (message) => {
++        const T0 = _temp;
++        return <T0 key={message.id} x={x} message={message} />;
++      };
++      $[3] = x;
++      $[4] = t2;
++    } else {
++      t2 = $[4];
++    }
++    t1 = messages.map(t2);
++    $[0] = messages;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  let t2;
++  if ($[5] !== t1) {
++    t2 = <>{t1}</>;
++    $[5] = t1;
++    $[6] = t2;
++  } else {
++    t2 = $[6];
++  }
++  return t2;
++}
++function _temp(t0) {
++  const $ = _c(3);
++  const { x: x, message: message } = t0;
++  let t1;
++  if ($[0] !== message || $[1] !== x) {
++    t1 = <Row x={x} message={message} />;
++    $[0] = message;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  return t1;
++}
++
++function Row(t0) {
++  const $ = _c(3);
++  const { x, message } = t0;
++  let t1;
++  if ($[0] !== message.text || $[1] !== x) {
++    t1 = (
++      <>
++        {x}
++        {message.text}
++      </>
++    );
++    $[0] = message.text;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  return t1;
++}
++
++function useX() {
++  return "x";
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        { id: 1, text: "one" },
++        { id: 2, text: "two" },
++      ],
++    },
++  ],
++};
++
++```
++      
++### Eval output
++(kind: ok) xonextwo
+\ No newline at end of file
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.js b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.js
+new file mode 100644
+index 0000000000..48608ffcf3
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-component-element.js
+@@ -0,0 +1,36 @@
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map(message => (
++        <Row key={message.id} x={x} message={message} />
++      ))}
++    </>
++  );
++}
++
++function Row({x, message}) {
++  return (
++    <>
++      {x}
++      {message.text}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.expect.md b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.expect.md
+new file mode 100644
+index 0000000000..65ff149d72
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.expect.md
+@@ -0,0 +1,96 @@
++
++## Input
++
++```javascript
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map(message => (
++        <div key={message.id} title={x}>
++          {message.text}
++        </div>
++      ))}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
++
++```
++
++## Code
++
++```javascript
++import { c as _c } from "react/compiler-runtime"; // @enableJsxOutlining
++function Component(t0) {
++  const $ = _c(7);
++  const { messages } = t0;
++  const x = useX();
++  let t1;
++  if ($[0] !== messages || $[1] !== x) {
++    let t2;
++    if ($[3] !== x) {
++      t2 = (message) => (
++        <div key={message.id} title={x}>
++          {message.text}
++        </div>
++      );
++      $[3] = x;
++      $[4] = t2;
++    } else {
++      t2 = $[4];
++    }
++    t1 = messages.map(t2);
++    $[0] = messages;
++    $[1] = x;
++    $[2] = t1;
++  } else {
++    t1 = $[2];
++  }
++  let t2;
++  if ($[5] !== t1) {
++    t2 = <>{t1}</>;
++    $[5] = t1;
++    $[6] = t2;
++  } else {
++    t2 = $[6];
++  }
++  return t2;
++}
++
++function useX() {
++  return "x";
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        { id: 1, text: "one" },
++        { id: 2, text: "two" },
++      ],
++    },
++  ],
++};
++
++```
++      
++### Eval output
++(kind: ok) <div title="x">one</div><div title="x">two</div>
+\ No newline at end of file
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.js b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.js
+new file mode 100644
+index 0000000000..8216bf3cac
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/jsx-outlining-single-host-element.js
+@@ -0,0 +1,29 @@
++// @enableJsxOutlining
++function Component({messages}) {
++  const x = useX();
++  return (
++    <>
++      {messages.map(message => (
++        <div key={message.id} title={x}>
++          {message.text}
++        </div>
++      ))}
++    </>
++  );
++}
++
++function useX() {
++  return 'x';
++}
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [
++    {
++      messages: [
++        {id: 1, text: 'one'},
++        {id: 2, text: 'two'},
++      ],
++    },
++  ],
++};
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.expect.md b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.expect.md
+new file mode 100644
+index 0000000000..375c17df22
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.expect.md
+@@ -0,0 +1,83 @@
++
++## Input
++
++```javascript
++// @compilationMode:"infer"
++// A component declared inside another function: `format` is bound in
++// makeComponent's scope, not the module, so the map callback must not be
++// outlined to module scope (where `format` is undefined).
++function makeComponent(label) {
++  function format(x) {
++    return label + x;
++  }
++  const Component = ({values}) => {
++    const items = values.map(v => format(v));
++    return <div>{items.join(',')}</div>;
++  };
++  return Component;
++}
++
++const Component = makeComponent('n=');
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [{values: [1, 2]}],
++};
++
++```
++
++## Code
++
++```javascript
++import { c as _c } from "react/compiler-runtime"; // @compilationMode:"infer"
++// A component declared inside another function: `format` is bound in
++// makeComponent's scope, not the module, so the map callback must not be
++// outlined to module scope (where `format` is undefined).
++function makeComponent(label) {
++  function format(x) {
++    return label + x;
++  }
++  const Component = (t0) => {
++    const $ = _c(5);
++    const { values } = t0;
++    let t1;
++    if ($[0] !== values) {
++      let t2;
++      if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
++        t2 = (v) => format(v);
++        $[2] = t2;
++      } else {
++        t2 = $[2];
++      }
++      const items = values.map(t2);
++      t1 = items.join(",");
++      $[0] = values;
++      $[1] = t1;
++    } else {
++      t1 = $[1];
++    }
++    let t2;
++    if ($[3] !== t1) {
++      t2 = <div>{t1}</div>;
++      $[3] = t1;
++      $[4] = t2;
++    } else {
++      t2 = $[4];
++    }
++    return t2;
++  };
++
++  return Component;
++}
++
++const Component = makeComponent("n=");
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [{ values: [1, 2] }],
++};
++
++```
++      
++### Eval output
++(kind: ok) <div>n=1,n=2</div>
+\ No newline at end of file
+diff --git a/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.js b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.js
+new file mode 100644
+index 0000000000..05e7f303c4
+--- /dev/null
++++ b/compiler/packages/babel-plugin-react-compiler/src/__tests__/fixtures/compiler/outline-function-nested-component-outer-binding.js
+@@ -0,0 +1,21 @@
++// @compilationMode:"infer"
++// A component declared inside another function: `format` is bound in
++// makeComponent's scope, not the module, so the map callback must not be
++// outlined to module scope (where `format` is undefined).
++function makeComponent(label) {
++  function format(x) {
++    return label + x;
++  }
++  const Component = ({values}) => {
++    const items = values.map(v => format(v));
++    return <div>{items.join(',')}</div>;
++  };
++  return Component;
++}
++
++const Component = makeComponent('n=');
++
++export const FIXTURE_ENTRYPOINT = {
++  fn: Component,
++  params: [{values: [1, 2]}],
++};

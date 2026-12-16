@@ -163,12 +163,13 @@ export async function capturePageStats(
   const cdp = await context.newCDPSession(page)
   await cdp.send('Performance.enable')
 
-  // Optional V8 CPU profiling
+  // Optional V8 CPU profiling. Enabled here, started with the measurement
+  // window below so the profile covers the same span as the CDP metrics
+  // (not page load or the initial mount).
   if (enableProfiling) {
     await cdp.send('Profiler.enable')
     // 100µs sampling (default is 1000µs) for usable line-level positionTicks
     await cdp.send('Profiler.setSamplingInterval', { interval: 100 })
-    await cdp.send('Profiler.start')
   }
 
   const heapSampling = process.env.BENCH_HEAP_SAMPLING === '1'
@@ -187,6 +188,14 @@ export async function capturePageStats(
   const beforeResult = await cdp.send('Performance.getMetrics')
   const before = metricsToMap(beforeResult.metrics as CDPMetricEntry[])
   const countersBefore = await page.evaluate(readSignalCounters)
+  if (enableProfiling) {
+    await cdp.send('Profiler.start')
+  }
+  // Count dispatches from here on only (see dispatch-timing.ts).
+  // A string, so `performance` is the page's (this file imports Node's).
+  await page.evaluate(
+    'window.__benchWindow && (window.__benchWindow.start = performance.now())',
+  )
 
   const wallStart = performance.now()
 
@@ -194,6 +203,16 @@ export async function capturePageStats(
 
   const wallEnd = performance.now()
   const wallTime = wallEnd - wallStart
+
+  await page.evaluate(
+    'window.__benchWindow && (window.__benchWindow.end = performance.now())',
+  )
+  let cpuProfile: V8CpuProfile | undefined
+  if (enableProfiling) {
+    const result = await cdp.send('Profiler.stop')
+    cpuProfile = result.profile as unknown as V8CpuProfile
+    await cdp.send('Profiler.disable')
+  }
 
   // Snapshot CDP metrics after the measurement window
   const afterResult = await cdp.send('Performance.getMetrics')
@@ -226,14 +245,6 @@ export async function capturePageStats(
   const reactTimingEntries: RenderResult[] = await page.evaluate(() => {
     return window.renderResults
   })
-
-  // Stop V8 CPU profiling and collect profile
-  let cpuProfile: V8CpuProfile | undefined
-  if (enableProfiling) {
-    const result = await cdp.send('Profiler.stop')
-    cpuProfile = result.profile as unknown as V8CpuProfile
-    await cdp.send('Profiler.disable')
-  }
 
   // Collect instrumentation stats if available
   let instrumentationStats: InstrumentationStatsResult | undefined
