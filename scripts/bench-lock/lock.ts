@@ -188,9 +188,11 @@ export function fmtDuration(ms: number) {
 /**
  * Finds the shared lock folder. Every worktree of a repo shares one git
  * common dir, so the folder sits next to it in the main checkout:
- * `<main checkout>/.bench-lock`. `BENCH_LOCK_DIR` overrides it.
+ * `<main checkout>/.bench-lock`. The lookup starts from this script's folder,
+ * not the caller's cwd, so sessions in other repos that run this script by
+ * path share the same lock. `BENCH_LOCK_DIR` overrides it.
  */
-export function resolveLockDir(cwd = process.cwd()) {
+export function resolveLockDir(cwd = import.meta.dir) {
   if (process.env.BENCH_LOCK_DIR)
     return path.resolve(process.env.BENCH_LOCK_DIR)
   let common: string
