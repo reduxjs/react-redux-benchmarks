@@ -50,6 +50,44 @@ tasklist //FI "IMAGENAME eq bun.exe"     # Git Bash on Windows
 pgrep -f bench.ts                         # Linux / WSL
 ```
 
+### Running alongside other sessions
+
+Timed runs are only worth something when nothing else loads the CPU. `scripts/bench-lock` is a lock that every worktree of this repo shares. Wrap any CPU-heavy command in it:
+
+```bash
+bun scripts/bench-lock/index.ts bench --label my-change -- bun bench.ts run -l 30
+bun scripts/bench-lock/index.ts tests -- pnpm exec vitest --run
+bun scripts/bench-lock/index.ts count -- pnpm exec tsx scripts/costmodel/run.ts --mode count ...
+bun scripts/bench-lock/index.ts status     # who holds it, who is queued, power state
+bun scripts/bench-lock/index.ts history    # last 20 runs
+```
+
+`pnpm bench-lock <kind> ...` does the same. A command given as one quoted argument (`bench 'pnpm build && pnpm start'`) runs through `bash -c`. Several arguments run as given.
+
+| Kind    | Use for                                      | Waits for              |
+| ------- | -------------------------------------------- | ---------------------- |
+| `bench` | timed runs                                   | everything             |
+| `tests` | heavy test suites, builds                    | `bench`, other `tests` |
+| `count` | counter runs, where only exact counts matter | `bench`                |
+
+Waiters are served in order among kinds that conflict, so a queued `bench` run is not starved by a stream of `count` runs. While waiting, it prints who holds the lock, since when, from which worktree and for what command.
+
+The lock lives in `.bench-lock/` in the **main checkout**, the folder that holds `.git`, found with `git rev-parse --git-common-dir`. All worktrees share it. Set `BENCH_LOCK_DIR` to use another folder. The folder also holds:
+
+- `runs/<date>/<id>.json`: one record per run with the command, git SHA, branch and dirty state, queue and run times, exit code, power scheme, AC state, CPU and load at start and end, other lock holders, and any warnings. `runs.jsonl` has one summary line per run.
+- `events.log`: acquire, release, and stale-lock removals.
+- `logs/<id>.log`: the command's output, with `--log`.
+
+**Stale locks.** Each holder writes its PID, start time and the PID of its command, and refreshes the file every 10 s. An entry is removed when neither process is running anymore. If the PID is alive but the heartbeat has stopped for 10 minutes, the entry is removed only when that PID now belongs to a process that started later (PID reuse). A heartbeat gap alone does not count, because the laptop may have slept. Entries from another host (WSL against Windows) are removed after 2 minutes without a heartbeat. `clear <id>` removes an entry by hand; add `--force` if its process is still running.
+
+**Run conditions.** A `bench` run checks power conditions once it holds the lock. It exits with code 75 when on battery or when the active power scheme does not match `/performance/i`. On native Linux it also exits when the CPU governor is not `performance`. Set `BENCH_LOCK_PERF_SCHEME` to a different regex for another machine, or pass `--allow-noisy` to run anyway and record the warning.
+
+Other options: `--timeout <min>` stops waiting (exit 76). `--affinity 0-7` pins the command and everything it starts to those logical CPUs. On Windows it sets the affinity of the lock process, which the command and Chrome inherit; on Linux it uses `taskset`.
+
+The lock also reads the old `D:/tmp/chatbench/*_RUNNING` files from `withlock.sh` as held locks, so both kinds of session see each other during the switch-over. It never removes those files. Set `BENCH_LOCK_LEGACY_DIR=` (empty) to turn that off.
+
+Tests: `pnpm test:bench-lock`.
+
 ## Reading results
 
 Two different questions, two different commands. Mixing them up produces nonsense.
