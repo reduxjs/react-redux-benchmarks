@@ -222,6 +222,21 @@ async function waitFor(cond: () => boolean, ms = 15_000) {
 }
 
 describe('CLI', () => {
+  test('power --json reports whether timed runs would be refused', () => {
+    const run = (scheme: string) =>
+      Bun.spawnSync(['bun', CLI, 'power', '--json'], {
+        env: { ...env(), BENCH_LOCK_PERF_SCHEME: scheme },
+      })
+    const refused = run('^no scheme has this name$')
+    expect(refused.exitCode).toBe(75)
+    const body = JSON.parse(refused.stdout.toString())
+    expect(body.okForTimedRuns).toBe(false)
+    expect(body.problems.join(' ')).toContain('power scheme')
+    const any = run('.')
+    const anyBody = JSON.parse(any.stdout.toString())
+    expect(any.exitCode).toBe(anyBody.okForTimedRuns ? 0 : 75)
+  })
+
   test('concurrent tests runs never overlap', async () => {
     const worker = path.join(dir, 'worker.ts')
     const log = path.join(dir, 'intervals.log')

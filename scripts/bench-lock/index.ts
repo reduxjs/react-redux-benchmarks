@@ -39,6 +39,8 @@ import {
 const USAGE = `usage:
   bench-lock <${KINDS.join('|')}> [options] [--] <command...>
   bench-lock status
+  bench-lock power [--json]   power and CPU state; exits 75 if a bench run
+                              would be refused
   bench-lock history [n]
   bench-lock clear <id> [--force]
 
@@ -458,6 +460,40 @@ function status() {
   )
 }
 
+function power(json: boolean) {
+  const c = readConditions()
+  const problems = timedRunProblems(c)
+  if (json) {
+    console.log(
+      JSON.stringify(
+        { ...c, okForTimedRuns: !problems.length, problems },
+        null,
+        2,
+      ),
+    )
+  } else {
+    const rows: [string, unknown][] = [
+      ['power scheme', c.powerScheme],
+      ['power mode overlay', c.powerModeOverlayGuid],
+      ['on AC', c.onAC],
+      ['battery %', c.batteryPercent],
+      ['governor', c.governor],
+      ['platform profile', c.platformProfile],
+      ['CPU', `${c.cpuModel} (${c.logicalCpus} logical)`],
+      ['load (1 min)', c.loadAvg1m],
+    ]
+    for (const [name, value] of rows)
+      if (value !== undefined) console.log(`${name.padEnd(19)}${value}`)
+    for (const e of c.errors) console.log(`could not read: ${e}`)
+    console.log(
+      problems.length
+        ? `timed runs would be refused: ${problems.join('; ')}`
+        : 'ok for timed runs',
+    )
+  }
+  if (problems.length) process.exitCode = EXIT_NOISY
+}
+
 function history(n: number) {
   const store = new LockStore(resolveLockDir(), resolveLegacyDir())
   if (!fs.existsSync(store.runsFile)) return console.log('no runs recorded yet')
@@ -512,6 +548,7 @@ if (import.meta.main) {
   const kind = sub === undefined ? undefined : parseKind(sub)
   if (kind) await run(parseRunArgs(kind, rest))
   else if (sub === 'status') status()
+  else if (sub === 'power') power(rest.includes('--json'))
   else if (sub === 'history') history(Number(rest[0] ?? 20))
   else if (sub === 'clear' && rest[0]) clear(rest[0], rest.includes('--force'))
   else

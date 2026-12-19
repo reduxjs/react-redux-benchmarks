@@ -59,6 +59,7 @@ bun scripts/bench-lock/index.ts bench --label my-change -- bun bench.ts run -l 3
 bun scripts/bench-lock/index.ts tests -- pnpm exec vitest --run
 bun scripts/bench-lock/index.ts count -- pnpm exec tsx scripts/costmodel/run.ts --mode count ...
 bun scripts/bench-lock/index.ts status     # who holds it, who is queued, power state
+bun scripts/bench-lock/index.ts power      # power scheme, AC, battery, CPU; --json for scripts
 bun scripts/bench-lock/index.ts history    # last 20 runs
 ```
 
@@ -80,7 +81,7 @@ The lock lives in `.bench-lock/` in the **main checkout**, the folder that holds
 
 **Stale locks.** Each holder writes its PID, start time and the PID of its command, and refreshes the file every 10 s. An entry is removed when neither process is running anymore. If the PID is alive but the heartbeat has stopped for 10 minutes, the entry is removed only when that PID now belongs to a process that started later (PID reuse). A heartbeat gap alone does not count, because the laptop may have slept. Entries from another host (WSL against Windows) are removed after 2 minutes without a heartbeat. `clear <id>` removes an entry by hand; add `--force` if its process is still running.
 
-**Run conditions.** A `bench` run checks power conditions once it holds the lock. It exits with code 75 when on battery or when the active power scheme does not match `/performance/i`. On native Linux it also exits when the CPU governor is not `performance`. Set `BENCH_LOCK_PERF_SCHEME` to a different regex for another machine, or pass `--allow-noisy` to run anyway and record the warning.
+**Run conditions.** A `bench` run checks power conditions once it holds the lock. It exits with code 75 when on battery or when the active power scheme does not match `/performance/i`. On native Linux it also exits when the CPU governor is not `performance`. Set `BENCH_LOCK_PERF_SCHEME` to a different regex for another machine, or pass `--allow-noisy` to run anyway and record the warning. `power` runs the same check without taking the lock: it prints the conditions (or JSON with `--json`, including `okForTimedRuns` and `problems`) and exits 75 when a timed run would be refused.
 
 Other options: `--timeout <min>` stops waiting (exit 76). `--affinity 0-7` pins the command and everything it starts to those logical CPUs. On Windows it sets the affinity of the lock process, which the command and Chrome inherit; on Linux it uses `taskset`.
 
