@@ -4,9 +4,9 @@ Performance benchmark harness for React-Redux. Renders real scenarios in headles
 
 Every run measures two builds side by side:
 
-| version key | what it is |
-|---|---|
-| `9.3.0` | react-redux 9.3.0 stock, from npm |
+| version key               | what it is                                                                               |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `9.3.0`                   | react-redux 9.3.0 stock, from npm                                                        |
 | `9.2.0-signals-selectors` | your local build, aliased under this name, built against its `react-redux/signals` entry |
 
 The second one is the local build under test. It gets that name via a package alias, regardless of what your working tree actually is. Build arms (see [Build options](#build-options)) add more version keys built from the same local package.
@@ -50,6 +50,43 @@ tasklist //FI "IMAGENAME eq bun.exe"     # Git Bash on Windows
 pgrep -f bench.ts                         # Linux / WSL
 ```
 
+### Running alongside other sessions
+
+Timed runs are only worth something when nothing else loads the CPU. `scripts/bench-lock` is a lock that every worktree of this repo shares. Wrap any CPU-heavy command in it:
+
+```bash
+bun scripts/bench-lock/index.ts bench --label my-change -- bun bench.ts run -l 30
+bun scripts/bench-lock/index.ts tests -- pnpm exec vitest --run
+bun scripts/bench-lock/index.ts count -- pnpm exec tsx scripts/costmodel/run.ts --mode count ...
+bun scripts/bench-lock/index.ts status     # who holds it, who is queued, power state
+bun scripts/bench-lock/index.ts power      # power scheme, AC, battery, CPU; --json for scripts
+bun scripts/bench-lock/index.ts history    # last 20 runs
+```
+
+`pnpm bench-lock <kind> ...` does the same. A command given as one quoted argument (`bench 'pnpm build && pnpm start'`) runs through `bash -c`. Several arguments run as given.
+
+| Kind    | Use for                                      | Waits for              |
+| ------- | -------------------------------------------- | ---------------------- |
+| `bench` | timed runs                                   | everything             |
+| `tests` | heavy test suites, builds                    | `bench`, other `tests` |
+| `count` | counter runs, where only exact counts matter | `bench`                |
+
+Waiters are served in order among kinds that conflict, so a queued `bench` run is not starved by a stream of `count` runs. While waiting, it prints who holds the lock, since when, from which worktree and for what command.
+
+The lock lives in `.bench-lock/` in the **main checkout**, the folder that holds `.git`, found with `git rev-parse --git-common-dir` from the script's own folder. All worktrees share it, and so do sessions in other repos that run the script by path (`bun <this repo>/scripts/bench-lock/index.ts ...`). Set `BENCH_LOCK_DIR` to use another folder. The folder also holds:
+
+- `runs/<date>/<id>.json`: one record per run with the command, git SHA, branch and dirty state, queue and run times, exit code, power scheme, AC state, CPU and load at start and end, other lock holders, and any warnings. `runs.jsonl` has one summary line per run.
+- `events.log`: acquire, release, and stale-lock removals.
+- `logs/<id>.log`: the command's output, with `--log`.
+
+**Stale locks.** Each holder writes its PID, start time and the PID of its command, and refreshes the file every 10 s. An entry is removed when neither process is running anymore. If the PID is alive but the heartbeat has stopped for 10 minutes, the entry is removed only when that PID now belongs to a process that started later (PID reuse). A heartbeat gap alone does not count, because the laptop may have slept. Entries from another host (WSL against Windows) are removed after 2 minutes without a heartbeat. `clear <id>` removes an entry by hand; add `--force` if its process is still running.
+
+**Run conditions.** A `bench` run checks power conditions once it holds the lock. It exits with code 75 when on battery or when the active power scheme does not match `/performance/i`. On native Linux it also exits when the CPU governor is not `performance`. Set `BENCH_LOCK_PERF_SCHEME` to a different regex for another machine, or pass `--allow-noisy` to run anyway and record the warning. `power` runs the same check without taking the lock: it prints the conditions (or JSON with `--json`, including `okForTimedRuns` and `problems`) and exits 75 when a timed run would be refused.
+
+Other options: `--timeout <min>` stops waiting (exit 76). `--affinity 0-7` pins the command and everything it starts to those logical CPUs. On Windows it sets the affinity of the lock process, which the command and Chrome inherit; on Linux it uses `taskset`.
+
+Tests: `pnpm test:bench-lock`.
+
 ## Reading results
 
 Two different questions, two different commands. Mixing them up produces nonsense.
@@ -86,15 +123,15 @@ The instrumentation window around `reconcileState` encloses the alien-signals ba
 
 `Blocked` is the sum of every `dispatch()` call's duration over the run, measured by `dispatchTimingMiddleware` (`src/common/dispatch-timing.ts`) around `next(action)`. It is the time the main thread spent unable to paint or handle input because a dispatch was in progress — the quantity [INP](https://web.dev/articles/inp) penalizes.
 
-**It measures where work runs, not how much there is.** react-redux notifies every subscriber synchronously inside `dispatch`, so on `master` this number tracks the real cost. But any change that moves the notification pass out of the synchronous window — deferring it to a macrotask, time-slicing it — makes `Blocked` collapse toward zero *without removing a single unit of work*.
+**It measures where work runs, not how much there is.** react-redux notifies every subscriber synchronously inside `dispatch`, so on `master` this number tracks the real cost. But any change that moves the notification pass out of the synchronous window — deferring it to a macrotask, time-slicing it — makes `Blocked` collapse toward zero _without removing a single unit of work_.
 
 A drop from `8704 ms` to `4 ms` is therefore not a 2000× speedup, and reporting it as one will not survive review. Always read `Blocked` alongside `Script` and `Task` from the CDP table, which do account for total work:
 
-| what changed | `Blocked` | `Script` / `Task` |
-|---|---|---|
-| work genuinely eliminated | down | down |
+| what changed                         | `Blocked`     | `Script` / `Task`     |
+| ------------------------------------ | ------------- | --------------------- |
+| work genuinely eliminated            | down          | down                  |
 | work relocated off the dispatch path | **down hard** | flat (or slightly up) |
-| work added | up | up |
+| work added                           | up            | up                    |
 
 Both are worth optimizing — responsiveness and throughput are different goals — but they are different claims and the table should make that visible.
 
@@ -126,14 +163,14 @@ Set `BENCH_HEAP_SAMPLING=1` to record a sampling heap profile per scenario and v
 
 ## Run options
 
-| Flag | Description |
-|------|-------------|
-| `--rr-dir <path>` | Path to the react-redux repo (required) |
-| `--label <name>` | Label for this run. Defaults to `<shortsha>[-dirty]-<branch>` |
-| `--sha <commit>` | Check out this commit before building. Restores your branch afterwards |
-| `--exports <file>` | Copy this file over `src/exports.ts` before building, restoring the original afterwards. Works with or without `--sha` |
-| `-l, --length <sec>` | Seconds per scenario (default: 10) |
-| `-s, --scenarios <list>` | Comma-separated scenario names |
+| Flag                     | Description                                                                                                            |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `--rr-dir <path>`        | Path to the react-redux repo (required)                                                                                |
+| `--label <name>`         | Label for this run. Defaults to `<shortsha>[-dirty]-<branch>`                                                          |
+| `--sha <commit>`         | Check out this commit before building. Restores your branch afterwards                                                 |
+| `--exports <file>`       | Copy this file over `src/exports.ts` before building, restoring the original afterwards. Works with or without `--sha` |
+| `-l, --length <sec>`     | Seconds per scenario (default: 10)                                                                                     |
+| `-s, --scenarios <list>` | Comma-separated scenario names                                                                                         |
 
 `report` also takes `--base <version>` (default `9.3.0`) and `--target <version>` (default `9.2.0-signals-selectors`).
 
@@ -152,17 +189,17 @@ An old commit may need a different exports file than today's, which is why the o
 
 The original fixed-rate scenarios (`deeptree-nested-hooks`, `forms`, `tree-view`, `entity-list`, `price-ticker`, ...) dispatch in a loop for the whole window. The `chat-*` scenarios instead drive discrete interactions in a chat app (80 channels, 300 users, 100–300 messages per channel) and report per-interaction timings:
 
-| scenario | what it varies |
-|---|---|
-| `chat-channel-switch` | baseline: switch channel, a few messages into the open channel, background messages and a presence change between switches |
-| `chat-switch-large` | 400–600 messages and 100 members per channel |
-| `chat-switch-revisit` | cycles through 6 channels, so most switches revisit a channel |
-| `chat-switch-unkeyed` | message list not keyed by channel, so a switch reconciles instead of remounting |
-| `chat-switch-sequence` | each switch is select, load a history page, mark read, reported per step and as `seq:total` |
+| scenario                           | what it varies                                                                                                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chat-channel-switch`              | baseline: switch channel, a few messages into the open channel, background messages and a presence change between switches                                |
+| `chat-switch-large`                | 400–600 messages and 100 members per channel                                                                                                              |
+| `chat-switch-revisit`              | cycles through 6 channels, so most switches revisit a channel                                                                                             |
+| `chat-switch-unkeyed`              | message list not keyed by channel, so a switch reconciles instead of remounting                                                                           |
+| `chat-switch-sequence`             | each switch is select, load a history page, mark read, reported per step and as `seq:total`                                                               |
 | `chat-sweep-m0` … `chat-sweep-m50` | 0–50 messages into the open channel after each switch, no background traffic, 79 first-visit switches; shows how switch cost amortizes over later updates |
-| `chat-heavy-sidebar` | sidebar rows with a deliberately heavy unmemoized selector that walks the mentions map per row |
-| `chat-heavy-sidebar-memo` | same rows reading a shared `createSelector` mention count |
-| `chat-heavy-sidebar-split` | same rows with the mention count read by a separate hook |
+| `chat-heavy-sidebar`               | sidebar rows with a deliberately heavy unmemoized selector that walks the mentions map per row                                                            |
+| `chat-heavy-sidebar-memo`          | same rows reading a shared `createSelector` mention count                                                                                                 |
+| `chat-heavy-sidebar-split`         | same rows with the mention count read by a separate hook                                                                                                  |
 
 Chat interaction names include `switch:first`, `switch:revisit`, `message:current:1st` and `message:current:later`.
 
@@ -170,13 +207,13 @@ Chat interaction names include `switch:first`, `switch:revisit`, `message:curren
 
 `pnpm build` (`scripts/build.ts`) takes:
 
-| Flag | Description |
-|------|-------------|
-| `--instrument` | Dispatch-cycle instrumentation, read by `pnpm start --instrument` |
-| `--scenarios=a,b` | Build only these scenarios |
+| Flag                   | Description                                                                                                                                                       |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--instrument`         | Dispatch-cycle instrumentation, read by `pnpm start --instrument`                                                                                                 |
+| `--scenarios=a,b`      | Build only these scenarios                                                                                                                                        |
 | `--no-react-profiling` | Use the normal react-dom build. The profiling build logs every component render to the performance timeline, which inflates script time for render-heavy versions |
-| `--arms=<list>` | Add one `<signals version>-<arm>` version key per name, built from the same package with tuning globals set before the app loads |
-| `--coarse-arm` | Same as including `coarse` in `--arms` |
+| `--arms=<list>`        | Add one `<signals version>-<arm>` version key per name, built from the same package with tuning globals set before the app loads                                  |
+| `--coarse-arm`         | Same as including `coarse` in `--arms`                                                                                                                            |
 
 Arm names are `-`-joined tokens: `coarse` keeps every signals hook on coarse re-runs, `k<N>` promotes a hook to path signals after N unchanged coarse hits, `m<N>` caps promotions per dispatch at N, and `counters` turns on the library's operation counters. For example `--arms=coarse,k2m50,k1-counters`. `bench.ts run` does not pass arms; build them by hand and run with `pnpm start`.
 
@@ -184,16 +221,16 @@ Arm names are `-`-joined tokens: `coarse` keeps every signals hook on coarse re-
 
 For results that need more than one run pair:
 
-| Script | Use |
-|------|-------------|
-| `bun scripts/run-rounds.ts <outDir> <rounds> <sec> [--versions a,b] <scenario[:sec]...>` | Runs each scenario and version for N rounds, alternating version order per round, and saves per-round JSON and `.cpuprofile` files |
-| `bun scripts/summarize.ts <dir> [version...]` | Averages `run-rounds` output per scenario and version, with ratios against the first version and per-switch cycle time for chat scenarios |
-| `scripts/profile-round.sh <out-dir> <tag> <sha\|HEAD> <scenarios> [reps]` | One instrumented `bench.ts` run for a library commit, then a plain build and REPS profiled runs |
-| `bun scripts/profile-diff.ts --a f1.cpuprofile --b g1.cpuprofile` | Per-function self and inclusive time diff between two sets of profiles |
-| `bun scripts/inclusive.ts <fn1,fn2> <profile...>` | Inclusive time for named functions |
-| `npx tsx scripts/analyze-profile.ts <profile>` | Line-level breakdown against the unminified dist bundles |
-| `bun scripts/run-summary.ts <profiled-run.txt>...` | Script time and dispatch count from saved `pnpm start --json` output |
-| `bun scripts/bundle-size.ts <react-redux dist dir>` | Minified and gzipped size of the stock and signals browser bundles |
+| Script                                                                                   | Use                                                                                                                                       |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `bun scripts/run-rounds.ts <outDir> <rounds> <sec> [--versions a,b] <scenario[:sec]...>` | Runs each scenario and version for N rounds, alternating version order per round, and saves per-round JSON and `.cpuprofile` files        |
+| `bun scripts/summarize.ts <dir> [version...]`                                            | Averages `run-rounds` output per scenario and version, with ratios against the first version and per-switch cycle time for chat scenarios |
+| `scripts/profile-round.sh <out-dir> <tag> <sha\|HEAD> <scenarios> [reps]`                | One instrumented `bench.ts` run for a library commit, then a plain build and REPS profiled runs                                           |
+| `bun scripts/profile-diff.ts --a f1.cpuprofile --b g1.cpuprofile`                        | Per-function self and inclusive time diff between two sets of profiles                                                                    |
+| `bun scripts/inclusive.ts <fn1,fn2> <profile...>`                                        | Inclusive time for named functions                                                                                                        |
+| `npx tsx scripts/analyze-profile.ts <profile>`                                           | Line-level breakdown against the unminified dist bundles                                                                                  |
+| `bun scripts/run-summary.ts <profiled-run.txt>...`                                       | Script time and dispatch count from saved `pnpm start --json` output                                                                      |
+| `bun scripts/bundle-size.ts <react-redux dist dir>`                                      | Minified and gzipped size of the stock and signals browser bundles                                                                        |
 
 ## Manual usage
 

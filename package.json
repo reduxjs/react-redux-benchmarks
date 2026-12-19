@@ -9,7 +9,9 @@
     "format": "prettier --write \"sources/**/src/*.{js,jsx,ts,tsx}\" *.js",
     "build": "tsx scripts/build.ts",
     "build:node": "tsx scripts/build-node.ts",
-    "serve": "npx http-server dist -o"
+    "serve": "npx http-server dist -o",
+    "bench-lock": "bun scripts/bench-lock/index.ts",
+    "test:bench-lock": "bun test scripts/bench-lock"
   },
   "repository": {
     "type": "git",

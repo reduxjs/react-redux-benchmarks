@@ -76,6 +76,7 @@ build/
 profiles/
 bisect-results/
 bench-results/
+.bench-lock/
 
 pprof*.pb.gz
 
