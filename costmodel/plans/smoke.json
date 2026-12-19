@@ -1,0 +1,9 @@
+{
+  "arms": ["rr-scan", "rr-signals", "store-exact", "context-coarse"],
+  "aa": "rr-scan",
+  "base": { "n": 2000, "m": 20, "w": 4, "s": 1, "g": 1, "u": 0 },
+  "configs": [{ "name": "base" }, { "name": "small", "n": 200, "m": 5 }],
+  "mutants": ["small"],
+  "timing": { "warm": 60, "minMs": 500, "minD": 30, "maxD": 200 },
+  "count": { "warm": 60, "dcount": 20 }
+}

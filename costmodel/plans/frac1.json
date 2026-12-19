@@ -1,0 +1,63 @@
+{
+  "arms": ["rr-scan", "rr-signals", "store-exact", "context-coarse"],
+  "aa": "rr-scan",
+  "base": {
+    "n": 8000,
+    "m": 1,
+    "w": 4,
+    "s": 1,
+    "g": 1,
+    "u": 0,
+    "cluster": 1,
+    "scrambleM": 100
+  },
+  "configs": [
+    {
+      "name": "F0",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 0
+    },
+    {
+      "name": "F0.125",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 0.125
+    },
+    {
+      "name": "F0.25",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 0.25
+    },
+    {
+      "name": "F0.5",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 0.5
+    },
+    {
+      "name": "F0.75",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 0.75
+    },
+    {
+      "name": "F1",
+      "n": 32000,
+      "scramble": 2,
+      "scrambleFrac": 1
+    }
+  ],
+  "mutants": [],
+  "timing": {
+    "warm": 100,
+    "minMs": 4000,
+    "minD": 60,
+    "maxD": 300
+  },
+  "count": {
+    "warm": 60,
+    "dcount": 20
+  }
+}

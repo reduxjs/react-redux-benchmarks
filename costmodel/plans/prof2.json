@@ -1,0 +1,37 @@
+{
+  "arms": ["store-exact"],
+  "base": {
+    "n": 8000,
+    "m": 1,
+    "w": 4,
+    "s": 1,
+    "g": 1,
+    "u": 0,
+    "cluster": 1,
+    "scrambleM": 100
+  },
+  "configs": [
+    {
+      "name": "N32000-s0",
+      "n": 32000,
+      "scramble": 0
+    },
+    {
+      "name": "N32000-s2",
+      "n": 32000,
+      "scramble": 2
+    }
+  ],
+  "mutants": [],
+  "timing": {
+    "warm": 100,
+    "minMs": 4000,
+    "minD": 60,
+    "maxD": 300
+  },
+  "count": {
+    "warm": 60,
+    "dcount": 20
+  },
+  "aa": "store-exact"
+}

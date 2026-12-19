@@ -13,6 +13,8 @@ The second one is the local build under test. It gets that name via a package al
 
 Requires [Bun](https://bun.sh) for `bench.ts` and pnpm for the benchmark app itself.
 
+The [`costmodel/`](costmodel/README.md) folder is a separate harness. It counts and times the work a single state update causes under different subscription mechanisms and libraries, and fits a per-item cost formula to the results. `pnpm costmodel run <plan>` runs it, taking the bench lock itself.
+
 ## The one command you usually want
 
 ```bash
@@ -57,7 +59,7 @@ Timed runs are only worth something when nothing else loads the CPU. `scripts/be
 ```bash
 bun scripts/bench-lock/index.ts bench --label my-change -- bun bench.ts run -l 30
 bun scripts/bench-lock/index.ts tests -- pnpm exec vitest --run
-bun scripts/bench-lock/index.ts count -- pnpm exec tsx scripts/costmodel/run.ts --mode count ...
+bun scripts/bench-lock/index.ts count -- pnpm exec tsx costmodel/scripts/run.ts --plan smoke --mode count
 bun scripts/bench-lock/index.ts status     # who holds it, who is queued, power state
 bun scripts/bench-lock/index.ts power      # power scheme, AC, battery, CPU; --json for scripts
 bun scripts/bench-lock/index.ts history    # last 20 runs

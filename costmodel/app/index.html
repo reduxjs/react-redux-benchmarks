@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>cost model</title>
+    <script>
+      /*COUNT_HOOK*/
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      const arm = new URLSearchParams(location.search).get('arm')
+      import('./' + arm + '.js').catch((e) => {
+        window.__result = { error: String(e && e.stack ? e.stack : e) }
+      })
+    </script>
+  </body>
+</html>

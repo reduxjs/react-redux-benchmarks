@@ -1,0 +1,45 @@
+{
+  "arms": ["rr-scan", "rr-signals", "store-exact"],
+  "aa": "rr-scan",
+  "base": {
+    "n": 2000,
+    "m": 100,
+    "w": 4,
+    "s": 1,
+    "g": 1,
+    "u": 0
+  },
+  "configs": [
+    {
+      "name": "N4000-k1",
+      "n": 4000,
+      "cluster": 1
+    },
+    {
+      "name": "N4000-k0",
+      "n": 4000,
+      "cluster": 0
+    },
+    {
+      "name": "N32000-k1",
+      "n": 32000,
+      "cluster": 1
+    },
+    {
+      "name": "N32000-k0",
+      "n": 32000,
+      "cluster": 0
+    }
+  ],
+  "mutants": [],
+  "timing": {
+    "warm": 200,
+    "minMs": 4000,
+    "minD": 60,
+    "maxD": 300
+  },
+  "count": {
+    "warm": 60,
+    "dcount": 20
+  }
+}
