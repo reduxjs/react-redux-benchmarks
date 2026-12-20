@@ -7,6 +7,9 @@
 // costs, and the observed span with the meter's own walk time subtracted.
 // The scenario must pass its store through renderApp (src/common/index.tsx),
 // which calls window.__COST_METER__.attachStore.
+// With an instrumented build (COSTMODEL_INSTRUMENT, costmodel/instrument),
+// each record carries the instrumentation record as `cm`; parity.ts compares
+// the two.
 import fs from 'fs'
 import path from 'path'
 import playwright from 'playwright'
@@ -92,6 +95,9 @@ async function main() {
       const records = await page.evaluate(
         'window.__COST_METER__.records().slice(-200)',
       )
+      const instrument = await page.evaluate(
+        'window.__CM__ ? window.__CM__.info() : null',
+      )
       const wallS = (Date.now() - t0) / 1000
       await context.close()
       results.push({
@@ -99,11 +105,17 @@ async function main() {
         version,
         wallS,
         attached,
+        instrument,
         errors,
         summary,
         records,
       })
       console.log(table(scenario, version, summary, wallS))
+      if (instrument)
+        console.log(
+          '\nInstrumented React:',
+          JSON.stringify(instrument).slice(0, 300),
+        )
       if (errors.length) console.log('\nPage errors:', errors.slice(0, 3))
       console.log('')
     }

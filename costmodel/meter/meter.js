@@ -13,6 +13,10 @@
 //   reset()             clear records and aggregates
 //   configure(opts)     costs, locality, components, maxRecords, onRecord
 //
+// When the instrumented React build is loaded (costmodel/instrument), the
+// meter passes store write and listener marks to `__CM__` and attaches the
+// instrumentation record for the same group to each record as `cm`.
+//
 // One "update" groups every dispatch and commit that happen before the next
 // macrotask: Redux dispatch, React-Redux notification, the sync-lane render in
 // a microtask, and the MutationObserver delivery. Transitions that commit in a
@@ -101,6 +105,7 @@
     for (var i = 0; i < COUNT_KEYS.length; i++) group[COUNT_KEYS[i]] = 0
     if (opts.components) group.components = new Map()
     channel.port2.postMessage(0)
+    if (global.__CM__) global.__CM__.open()
     return group
   }
 
@@ -152,6 +157,7 @@
       })
       r.renderedBy = top.slice(0, 8)
     }
+    if (global.__CM__) r.cm = global.__CM__.close()
     records.push(r)
     if (records.length > opts.maxRecords)
       records.splice(0, records.length - opts.maxRecords)
@@ -381,6 +387,7 @@
             : String(action),
       )
       g.pendingStart = performance.now()
+      if (global.__CM__) global.__CM__.markWrite()
       try {
         return dispatch.apply(this, arguments)
       } finally {
@@ -413,12 +420,15 @@
             }
           }
         }
+        var cm = listenerDepth === 0 ? global.__CM__ : null
+        if (cm) cm.markListenerStart()
         listenerDepth++
         try {
           return listener.apply(this, arguments)
         } finally {
           listenerDepth--
           if (t0) g.notifyMs += performance.now() - t0
+          if (cm) cm.markListenerEnd()
         }
       })
     }
@@ -436,5 +446,8 @@
     reset: reset,
     configure: configure,
     defaultCosts: DEFAULT_COSTS,
+    // For costmodel/instrument/runtime.js, which opens a meter group when
+    // React renders or commits before any dispatch or DevTools commit.
+    _openGroup: openGroup,
   }
 })(typeof window !== 'undefined' ? window : globalThis)
