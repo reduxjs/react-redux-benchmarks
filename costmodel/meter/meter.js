@@ -99,6 +99,7 @@
       start: performance.now(),
       end: 0,
       meterMs: 0,
+      tailMeterMs: 0,
       types: [],
       components: null,
     }
@@ -136,15 +137,33 @@
       : first + ' +' + (g.types.length - 1)
   }
 
+  var deferTimer = 0
+  function deferredClose() {
+    deferTimer = 0
+    closeGroup()
+  }
+
   function closeGroup() {
     var g = group
     if (!g) return
+    // With the instrumentation runtime loaded, keep the group open while
+    // React still has work from it: a render pass not yet committed, or
+    // pending lanes (a deferred pass, a transition, a Suspense retry).
+    var cm = global.__CM__
+    if (cm && cm.busy() && performance.now() - g.start < cm.maxGroupMs) {
+      if (!deferTimer) deferTimer = setTimeout(deferredClose, 1)
+      return
+    }
     if (observer) countMutations(observer.takeRecords())
     group = null
     var r = { key: keyOf(g), types: g.types }
     for (var i = 0; i < COUNT_KEYS.length; i++)
       r[COUNT_KEYS[i]] = g[COUNT_KEYS[i]]
-    r.spanMs = Math.max(0, (g.end || g.start) - g.start - g.meterMs)
+    // The last commit's walk runs after g.end, so it is not in the span.
+    r.spanMs = Math.max(
+      0,
+      (g.end || g.start) - g.start - (g.meterMs - g.tailMeterMs),
+    )
     r.meterMs = g.meterMs
     r.estUs = estimate(r)
     if (g.components) {
@@ -307,6 +326,7 @@
     walk(root.current, g)
     var walkMs = performance.now() - t0
     g.meterMs += walkMs
+    g.tailMeterMs = walkMs
     // A commit inside a store listener means notify time includes render and
     // commit work; keep the meter's own walk out of it.
     if (listenerDepth > 0) {
@@ -396,7 +416,10 @@
           g.reduceMs += t - g.pendingStart
           g.pendingStart = 0
         }
-        if (group === g) g.end = t
+        if (group === g) {
+          g.end = t
+          g.tailMeterMs = 0
+        }
       }
     }
     store.getState = function () {

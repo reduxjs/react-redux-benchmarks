@@ -130,7 +130,7 @@ export const SITES: Site[] = [
     fn: 'renderRootSync',
     kind: 'wrap',
     modes: both,
-    enter: '__cm.renderEnter(0)',
+    enter: '__cm.renderEnter(0, arguments[1])',
     exit: '__cm.renderExit()',
   },
   {
@@ -138,7 +138,7 @@ export const SITES: Site[] = [
     fn: 'renderRootConcurrent',
     kind: 'wrap',
     modes: both,
-    enter: '__cm.renderEnter(1)',
+    enter: '__cm.renderEnter(1, arguments[1])',
     exit: '__cm.renderExit()',
   },
   {
@@ -146,7 +146,7 @@ export const SITES: Site[] = [
     fn: 'prepareFreshStack',
     kind: 'entry',
     modes: both,
-    code: '__cm.freshStack()',
+    code: '__cm.freshStack(%2, %1)',
   },
   {
     id: 'begin-work',
@@ -228,7 +228,7 @@ export const SITES: Site[] = [
     fn: 'commitRoot',
     kind: 'entry',
     modes: both,
-    code: '__cm.commitEnter()',
+    code: '__cm.commitEnter(%3, %1)',
   },
   {
     id: 'flush-mutation-effects',
