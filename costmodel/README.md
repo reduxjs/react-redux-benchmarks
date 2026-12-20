@@ -121,6 +121,8 @@ Other findings:
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `app/`      | The page. `driver.ts` runs updates and collects counts; `state.ts` holds the row state and reducer; `tree.tsx` holds the row and group components; `arms/<arm>.tsx` holds one file per arm, with shared wiring in `reduxArm.tsx`, `singleStoreArm.tsx` and `reduxUsesArm.tsx`. `countHook.js` is a DevTools-hook shim that counts fibers per commit. |
 | `scripts/`  | `cm.ts` (the `pnpm costmodel` entry point), `build.ts`, `run.ts`, `laws.ts`, `fit.ts`, `predict.ts`, `profdiff.ts`, `lhs.ts`, `libs.ts`, `paths.ts`, plus the React Compiler plugin and runtime shim.                                                                                                                                                |
+| `meter/`    | Scenario cost meter: `meter.js` (in-page) and `run.ts` (Playwright runner). See "Scenario cost meter".                                                                                                                                                                                                                                               |
+| `pr44/`     | Count, timing and profile-attribution tools for react-redux-benchmarks PR #44's scenarios, plus the review worktree's edits as a patch. Run against a PR #44 checkout. See `pr44/README.md`.                                                                                                                                                         |
 | `plans/`    | Committed run plans (JSON): arms, configs, held-out configs, mutants and timing settings.                                                                                                                                                                                                                                                            |
 | `results/`  | Committed fit reports, copied from runs with `pnpm costmodel save <run>`.                                                                                                                                                                                                                                                                            |
 | `libs.json` | Manifest of library builds that don't come from npm through `package.json`.                                                                                                                                                                                                                                                                          |
@@ -187,6 +189,43 @@ The scripts can also run on their own. Each one accepts a plan name or path, and
 | `predict.ts <run> --coef coef.json`    | Predicts each arm from counts and coefficients, before or after timing. `--as arm=base` borrows per-arm terms from another arm, and `--breakdown config` prints time per term.                                                                             |
 | `profdiff.ts <run> <cfgA> <cfgB>`      | Self time per function between two configs from `--cpuprofile` runs.                                                                                                                                                                                       |
 | `lhs.ts --out <name>`                  | Generates a Latin hypercube plan with random held-out configs and a bail ladder.                                                                                                                                                                           |
+
+## Scenario cost meter
+
+`meter/meter.js` measures the same terms on the real benchmark scenarios in `src/scenarios/`, one record per update. It's a classic script with no dependencies. It chains onto `__REACT_DEVTOOLS_GLOBAL_HOOK__` and walks the fibers of each commit, the same way `app/countHook.js` does, and counts DOM mutations with a MutationObserver. `renderApp` in `src/common/index.tsx` calls `window.__COST_METER__?.attachStore(store)`, which wraps `dispatch`, `getState` and `subscribe` on the Redux store.
+
+Each record covers all dispatches and commits before the next macrotask, keyed by action type:
+
+| Field              | What                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------- |
+| checks             | `getState` calls inside a store listener (selector runs)                               |
+| listenerCalls      | store listener calls                                                                   |
+| rendered, bailed   | component fibers that rendered, and that were cloned without rendering                 |
+| mounted, unmounted | component fibers created and removed                                                   |
+| hostVisited        | host and text fibers visited                                                           |
+| domMutations       | MutationObserver records                                                               |
+| reduceMs           | dispatch start to the first listener call (the state write)                            |
+| notifyMs           | time inside store listeners                                                            |
+| spanMs             | dispatch start to the last commit, minus the meter's own walk time                     |
+| estUs              | estimate per term from the meter's default unit costs (list-harness prices, see below) |
+
+Run it on built scenarios:
+
+```bash
+pnpm build --no-react-profiling --scenarios=price-ticker,tree-view
+VERSIONS=9.3.0 SECONDS=8 OUT=<dir> pnpm exec tsx costmodel/meter/run.ts price-ticker tree-view
+```
+
+`run.ts` serves `dist/`, injects the meter with `addInitScript`, skips `SKIP` seconds (default 3), records `SECONDS` seconds, and prints one table per scenario. Other env: `LOCALITY` (multiplier on the bail term), `BENCH_PORT` (default 9331). Timed runs should go through `pnpm bench-lock` like the harness.
+
+In the page, `window.__COST_METER__` has `summary()`, `records()`, `report()` (`console.table`), `reset()`, `configure({ costs, locality, components, maxRecords, onRecord })` and `defaultCosts`.
+
+Limits:
+
+- Counts are exact and repeat across runs. Times from one 8 s run vary by up to ±25%.
+- The default unit costs come from the list harness. Real selectors cost 0.3–3.6 µs per check against 0.13–0.20 in the harness, so `estUs` is a reference, not a prediction.
+- Only Redux stores are wrapped. Checks done inside React (`use(store)`, `useSyncExternalStore` without a selector, context) aren't counted, and the gap before React starts rendering isn't separated from render. Build-time instrumentation of React is planned to cover both.
+- It can't measure locality; the walk sees which fibers were visited, not where they sit in memory.
 
 ## Library builds
 
