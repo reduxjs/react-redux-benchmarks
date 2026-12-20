@@ -21,7 +21,7 @@ const onAppRendered: ProfilerProps['onRender'] = (
   actualTime,
   baseTime,
   startTime,
-  commitTime
+  commitTime,
 ) => {
   renderResults.push({
     id,
@@ -34,6 +34,8 @@ const onAppRendered: ProfilerProps['onRender'] = (
 }
 
 export const renderApp = (App: React.ComponentType, store: Store) => {
+  // @ts-ignore set by costmodel/meter/meter.js when the page loads it
+  window.__COST_METER__?.attachStore(store)
   const rootElements = (
     <Profiler id="appProfiler" onRender={onAppRendered}>
       <Provider store={store}>
