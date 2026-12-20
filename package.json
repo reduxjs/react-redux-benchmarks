@@ -11,7 +11,8 @@
     "build:node": "tsx scripts/build-node.ts",
     "serve": "npx http-server dist -o",
     "bench-lock": "bun scripts/bench-lock/index.ts",
-    "test:bench-lock": "bun test scripts/bench-lock"
+    "test:bench-lock": "bun test scripts/bench-lock",
+    "costmodel": "tsx costmodel/scripts/cm.ts"
   },
   "repository": {
     "type": "git",
@@ -46,6 +47,7 @@
     "react-redux": "file:.yalc/react-redux",
     "react-redux-9.2.0-signals-selectors": "file:.yalc\\react-redux",
     "react-redux-9.3.0": "npm:react-redux@9.3.0",
+    "react-redux-9.3.2": "npm:react-redux@9.3.2",
     "recursive-copy": "^2.0.9",
     "redux": "^5.0.0",
     "reselect": "^5.0.0",
@@ -57,6 +59,8 @@
   "devDependencies": {
     "@ast-grep/napi": "^0.43.0",
     "@happy-dom/global-registrator": "^20.10.1",
+    "@tanstack/react-store": "0.11.4",
+    "@tanstack/store": "0.11.3",
     "@types/cli-table2": "^0.2.3",
     "@types/express": "^4.17.17",
     "@types/fs-extra": "^9.0.12",
@@ -68,8 +72,11 @@
     "alien-signals": "^3.2.1",
     "fs-extra": "^10.0.0",
     "happy-dom": "^18.0.1",
+    "jotai": "3.1.0",
+    "oxc-transform-react": "0.162.0",
     "prettier": "latest",
-    "vite": "^8"
+    "vite": "^8",
+    "zustand": "5.1.0"
   },
   "packageManager": "pnpm@11.0.2"
 }

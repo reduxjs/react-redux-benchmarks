@@ -1,0 +1,22 @@
+{
+  "react-38728": {
+    "kind": "copy",
+    "description": "React, ReactDOM and scheduler built from facebook/react PR #38728 (concurrent store, use(store)); the default React for every plan",
+    "include": ["react", "react-dom", "scheduler"],
+    "hash": "6a1ccc9b0cc04e42576ec46776e83a2529b8f3eea644876adab738360166b18b"
+  },
+  "react-19.3.1": {
+    "kind": "npm",
+    "description": "Stock React 19.3.1, for plans that set \"react\": \"react-19.3.1\"",
+    "packages": {
+      "react": "19.3.1",
+      "react-dom": "19.3.1"
+    }
+  },
+  "rr-signals-363e722": {
+    "kind": "copy",
+    "description": "React-Redux signals branch built at commit 363e722 (pnpm build), used by the rr-signals arm",
+    "include": ["dist", "package.json"],
+    "hash": "367c1e09152b28f6866b90b542476efbf8d2ff1a28d1145b9d60f01d57395b04"
+  }
+}

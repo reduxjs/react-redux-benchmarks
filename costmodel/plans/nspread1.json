@@ -1,0 +1,85 @@
+{
+  "arms": ["rr-scan", "rr-signals", "store-exact", "context-coarse"],
+  "aa": "rr-scan",
+  "base": {
+    "n": 2000,
+    "m": 100,
+    "w": 4,
+    "s": 1,
+    "g": 1,
+    "u": 0
+  },
+  "configs": [
+    {
+      "name": "N1000-k1",
+      "n": 1000,
+      "cluster": 1
+    },
+    {
+      "name": "N1000-k0",
+      "n": 1000,
+      "cluster": 0
+    },
+    {
+      "name": "N2000-k1",
+      "n": 2000,
+      "cluster": 1
+    },
+    {
+      "name": "N2000-k0",
+      "n": 2000,
+      "cluster": 0
+    },
+    {
+      "name": "N4000-k1",
+      "n": 4000,
+      "cluster": 1
+    },
+    {
+      "name": "N4000-k0",
+      "n": 4000,
+      "cluster": 0
+    },
+    {
+      "name": "N8000-k1",
+      "n": 8000,
+      "cluster": 1
+    },
+    {
+      "name": "N8000-k0",
+      "n": 8000,
+      "cluster": 0
+    },
+    {
+      "name": "N16000-k1",
+      "n": 16000,
+      "cluster": 1
+    },
+    {
+      "name": "N16000-k0",
+      "n": 16000,
+      "cluster": 0
+    },
+    {
+      "name": "N32000-k1",
+      "n": 32000,
+      "cluster": 1
+    },
+    {
+      "name": "N32000-k0",
+      "n": 32000,
+      "cluster": 0
+    }
+  ],
+  "mutants": [],
+  "timing": {
+    "warm": 200,
+    "minMs": 4000,
+    "minD": 60,
+    "maxD": 300
+  },
+  "count": {
+    "warm": 60,
+    "dcount": 20
+  }
+}

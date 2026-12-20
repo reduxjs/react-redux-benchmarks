@@ -77,6 +77,9 @@ profiles/
 bisect-results/
 bench-results/
 .bench-lock/
+costmodel/runs/
+costmodel/libs/
+costmodel/dist/
 
 pprof*.pb.gz
 
