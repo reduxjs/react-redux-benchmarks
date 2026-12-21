@@ -105,6 +105,19 @@ const timeout = (ms: number) => new Promise((res) => setTimeout(res, ms))
 export function runServer(port: number, sources: string): Promise<Server> {
   const app = express()
 
+  // ISOLATE=1 (or a set COSTMODEL_INSTRUMENT) serves the page cross-origin
+  // isolated, which gives performance.now() 5 µs resolution instead of 100 µs.
+  const instrument = process.env.COSTMODEL_INSTRUMENT
+  if (
+    process.env.ISOLATE === '1' ||
+    (instrument && instrument !== 'off' && instrument !== '0')
+  ) {
+    app.use((_req, res, next) => {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+      res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
+      next()
+    })
+  }
   app.use(express.static(sources))
 
   return new Promise((resolve, reject) => {

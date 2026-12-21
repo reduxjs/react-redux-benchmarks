@@ -3,6 +3,11 @@ import path from 'path'
 import fs from 'fs-extra'
 import glob from 'glob'
 import { instrumentationPlugin } from './plugins/instrumentationPlugin'
+import {
+  instrumentMode,
+  reactInstrumentPlugin,
+  runtimeSource,
+} from '../costmodel/instrument/plugin'
 
 const pkg = require(path.join(process.cwd(), 'package.json'))
 
@@ -14,6 +19,10 @@ const useReactProfiling = !process.argv.includes('--no-react-profiling')
 // global set before the app loads that keeps every signals hook on coarse
 // re-runs instead of promoting it to path signals.
 const buildCoarseArm = process.argv.includes('--coarse-arm')
+// COSTMODEL_INSTRUMENT=counts|phases inserts the cost-model counters and
+// phase timestamps into react-dom (costmodel/instrument) and loads its runtime
+// ahead of the app.
+const reactInstrument = instrumentMode()
 
 // `--arms=k2m50,counters,k1-counters` adds one `<signals version>-<arm>` arm
 // per name, each setting signals tuning globals before the app loads:
@@ -186,6 +195,7 @@ async function bundle(options: BuildOptions) {
       reactReduxResolvePlugin,
       babelRuntimeCjsFixPlugin,
       ...(enableInstrumentation ? [instrumentationPlugin()] : []),
+      ...(reactInstrument ? [reactInstrumentPlugin(reactInstrument)] : []),
     ],
     build: {
       outDir: outputFolder,
@@ -235,13 +245,17 @@ async function bundle(options: BuildOptions) {
 
   // Copy over the HTML host page
   let html = fs.readFileSync('src/common/index.html', 'utf8')
-  if (globals.length > 0) {
+  const headScripts = [
+    ...(globals.length > 0 ? [globals.join('; ')] : []),
+    ...(reactInstrument ? [runtimeSource()] : []),
+  ]
+  if (headScripts.length > 0) {
     const moduleScript = '<script type="module" src="./app.js"></script>'
     if (!html.includes(moduleScript)) {
       throw new Error('index.html is missing the app.js module script')
     }
-    const globalsScript = `<script>${globals.join('; ')}</script>`
-    html = html.replace(moduleScript, `${globalsScript}\n    ${moduleScript}`)
+    const scripts = headScripts.map((s) => `<script>${s}</script>`).join('\n    ')
+    html = html.replace(moduleScript, `${scripts}\n    ${moduleScript}`)
   }
   fs.writeFileSync(path.join(outputFolder, 'index.html'), html)
 }
@@ -304,6 +318,7 @@ async function main() {
 
 console.log('Available versions: ', availableVersions)
 console.log('React profiling build: ', useReactProfiling)
+if (reactInstrument) console.log('React instrumentation: ', reactInstrument)
 console.log('Available scenarios: ', allScenarios)
 
 main()

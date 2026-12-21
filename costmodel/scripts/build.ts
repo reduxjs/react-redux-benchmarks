@@ -7,12 +7,19 @@
 // React Compiler (oxc); its shared chunks get an `rc-` prefix so compiled and
 // plain modules never mix. Output: <out>/{index.html,<arm>.js,...}.
 // COSTMODEL_ARMS (comma list) overrides the plan's arms.
+// COSTMODEL_INSTRUMENT=counts|phases instruments react-dom (costmodel/instrument)
+// and puts its runtime ahead of the count hook.
 import { build, type Plugin } from 'vite'
 import path from 'path'
 import fs from 'fs-extra'
 import { reactCompilerPlugin } from './reactCompilerPlugin'
 import { libRoot } from './libs'
 import { appDir, repoRoot } from './paths'
+import {
+  instrumentMode,
+  reactInstrumentPlugin,
+  runtimeSource,
+} from '../instrument/plugin'
 
 const arg = (name: string) => {
   const i = process.argv.indexOf(`--${name}`)
@@ -48,6 +55,7 @@ const allArms = [
   'rr-scan-lean',
 ]
 const arms = process.env.COSTMODEL_ARMS?.split(',') ?? plan.arms
+const reactInstrument = instrumentMode()
 for (const a of arms)
   if (!allArms.includes(a)) throw new Error(`unknown arm ${a}`)
 
@@ -96,9 +104,11 @@ async function main() {
       root: repoRoot,
       logLevel: 'warn',
       define: { 'process.env.NODE_ENV': JSON.stringify('production') },
-      plugins: compiler
-        ? [resolvePlugin, reactCompilerPlugin(appDir)]
-        : [resolvePlugin],
+      plugins: [
+        resolvePlugin,
+        ...(compiler ? [reactCompilerPlugin(appDir)] : []),
+        ...(reactInstrument ? [reactInstrumentPlugin(reactInstrument)] : []),
+      ],
       build: {
         outDir,
         emptyOutDir: false,
@@ -121,7 +131,9 @@ async function main() {
     })
   if (plain.length) await pass(plain, false)
   if (compiled.length) await pass(compiled, true)
-  const hook = fs.readFileSync(path.join(appDir, 'countHook.js'), 'utf8')
+  const hook =
+    (reactInstrument ? runtimeSource() + '\n' : '') +
+    fs.readFileSync(path.join(appDir, 'countHook.js'), 'utf8')
   const html = fs
     .readFileSync(path.join(appDir, 'index.html'), 'utf8')
     .replace('/*COUNT_HOOK*/', hook)
