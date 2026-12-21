@@ -20,8 +20,10 @@
 //           top-level listener returns), renderStart, renderEnd, commitStart
 //           (mutation phase starts), commitDone (layout effects done, before
 //           the DevTools hook), passiveDone
-//   ms:     write, notify, gap (notify end to render start), render (summed
-//           renderRoot time), commit (mutation + layout), passive
+//   ms:     write (summed, dispatch to first listener), notify (summed time
+//           in top-level listeners), gap (last listener end to the group's
+//           first render start), render (summed renderRoot time), commit
+//           (mutation + layout), passive
 //   counts: counter deltas for the group (see sites.ts COUNTERS)
 //   discarded: render counters from renders restarted before they committed
 //   passes: render passes that ran in the group, oldest first:
@@ -115,6 +117,11 @@
       own: own,
       start: now(),
       t: t,
+      writeT0: 0,
+      listenerT0: 0,
+      writeMs: 0,
+      notifyMs: 0,
+      gapMs: 0,
       renderMs: 0,
       commitMs: 0,
       passiveMs: 0,
@@ -164,14 +171,12 @@
         disc[meta.counters[k]] = discarded[k] - discardBase[k]
       }
     }
-    var lastWrite = t.lastListener || t.writeDone
     var r = {
       t: t,
       ms: {
-        write: t.writeDone && t.writeStart ? t.writeDone - t.writeStart : 0,
-        notify:
-          t.lastListener && t.writeDone ? t.lastListener - t.writeDone : 0,
-        gap: t.renderStart && lastWrite ? t.renderStart - lastWrite : 0,
+        write: g.writeMs,
+        notify: g.notifyMs,
+        gap: g.gapMs,
         render: g.renderMs,
         commit: g.commitMs,
         passive: g.passiveMs,
@@ -230,9 +235,9 @@
     if (outcome === 'restarted' && group) group.discardedMs += pass.ms
   }
 
-  function setOnce(key, value) {
-    var g = ensure()
-    if (!g.t[key]) g.t[key] = value
+  function endWrite(g, t) {
+    if (g.writeT0) g.writeMs += t - g.writeT0
+    g.writeT0 = 0
   }
 
   global.__CM__ = {
@@ -241,13 +246,27 @@
     open: open,
     close: finish,
     markWrite: function () {
-      setOnce('writeStart', now())
+      var g = ensure()
+      g.writeT0 = now()
+      if (!g.t.writeStart) g.t.writeStart = g.writeT0
+    },
+    // A dispatch returned without notifying any listener.
+    markWriteEnd: function () {
+      endWrite(ensure(), now())
     },
     markListenerStart: function () {
-      setOnce('writeDone', now())
+      var g = ensure()
+      var t = now()
+      endWrite(g, t)
+      g.listenerT0 = t
+      if (!g.t.writeDone) g.t.writeDone = t
     },
     markListenerEnd: function () {
-      ensure().t.lastListener = now()
+      var g = ensure()
+      var t = now()
+      if (g.listenerT0) g.notifyMs += t - g.listenerT0
+      g.listenerT0 = 0
+      g.t.lastListener = t
     },
     // React hooks (inserted by plugin.ts).
     renderEnter: function (concurrent, _lanes) {
@@ -255,7 +274,10 @@
       renderKind = concurrent
       var g = ensure()
       renderT0 = now()
-      if (!g.t.renderStart) g.t.renderStart = renderT0
+      if (!g.t.renderStart) {
+        g.t.renderStart = renderT0
+        if (g.t.lastListener) g.gapMs = renderT0 - g.t.lastListener
+      }
       c[renders]++
     },
     renderExit: function () {

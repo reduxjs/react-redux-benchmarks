@@ -117,18 +117,19 @@ Other findings:
 
 ## Layout
 
-| Path        | What                                                                                                                                                                                                                                                                                                                                                 |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `app/`      | The page. `driver.ts` runs updates and collects counts; `state.ts` holds the row state and reducer; `tree.tsx` holds the row and group components; `arms/<arm>.tsx` holds one file per arm, with shared wiring in `reduxArm.tsx`, `singleStoreArm.tsx` and `reduxUsesArm.tsx`. `countHook.js` is a DevTools-hook shim that counts fibers per commit. |
-| `scripts/`  | `cm.ts` (the `pnpm costmodel` entry point), `build.ts`, `run.ts`, `laws.ts`, `fit.ts`, `predict.ts`, `profdiff.ts`, `lhs.ts`, `libs.ts`, `paths.ts`, plus the React Compiler plugin and runtime shim.                                                                                                                                                |
-| `meter/`    | Scenario cost meter: `meter.js` (in-page) and `run.ts` (Playwright runner). See "Scenario cost meter".                                                                                                                                                                                                                                               |
-| `pr44/`     | Count, timing and profile-attribution tools for react-redux-benchmarks PR #44's scenarios, plus the review worktree's edits as a patch. Run against a PR #44 checkout. See `pr44/README.md`.                                                                                                                                                         |
-| `plans/`    | Committed run plans (JSON): arms, configs, held-out configs, mutants and timing settings.                                                                                                                                                                                                                                                            |
-| `results/`  | Committed fit reports, copied from runs with `pnpm costmodel save <run>`.                                                                                                                                                                                                                                                                            |
-| `libs.json` | Manifest of library builds that don't come from npm through `package.json`.                                                                                                                                                                                                                                                                          |
-| `runs/`     | Generated run data (gitignored).                                                                                                                                                                                                                                                                                                                     |
-| `libs/`     | Fetched or imported library builds (gitignored).                                                                                                                                                                                                                                                                                                     |
-| `dist/`     | Built arm bundles (gitignored, per checkout).                                                                                                                                                                                                                                                                                                        |
+| Path          | What                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app/`        | The page. `driver.ts` runs updates and collects counts; `state.ts` holds the row state and reducer; `tree.tsx` holds the row and group components; `arms/<arm>.tsx` holds one file per arm, with shared wiring in `reduxArm.tsx`, `singleStoreArm.tsx` and `reduxUsesArm.tsx`. `countHook.js` is a DevTools-hook shim that counts fibers per commit. |
+| `scripts/`    | `cm.ts` (the `pnpm costmodel` entry point), `build.ts`, `run.ts`, `laws.ts`, `fit.ts`, `predict.ts`, `profdiff.ts`, `lhs.ts`, `libs.ts`, `paths.ts`, plus the React Compiler plugin and runtime shim.                                                                                                                                                |
+| `meter/`      | Scenario cost meter: `meter.js` (in-page) and `run.ts` (Playwright runner). See "Scenario cost meter".                                                                                                                                                                                                                                               |
+| `instrument/` | Build transform that adds counters and phase timestamps to React DOM, plus its checks and the cost fit. See "React build instrumentation".                                                                                                                                                                                                           |
+| `pr44/`       | Count, timing and profile-attribution tools for react-redux-benchmarks PR #44's scenarios, plus the review worktree's edits as a patch. Run against a PR #44 checkout. See `pr44/README.md`.                                                                                                                                                         |
+| `plans/`      | Committed run plans (JSON): arms, configs, held-out configs, mutants and timing settings.                                                                                                                                                                                                                                                            |
+| `results/`    | Committed fit reports, copied from runs with `pnpm costmodel save <run>`.                                                                                                                                                                                                                                                                            |
+| `libs.json`   | Manifest of library builds that don't come from npm through `package.json`.                                                                                                                                                                                                                                                                          |
+| `runs/`       | Generated run data (gitignored).                                                                                                                                                                                                                                                                                                                     |
+| `libs/`       | Fetched or imported library builds (gitignored).                                                                                                                                                                                                                                                                                                     |
+| `dist/`       | Built arm bundles (gitignored, per checkout).                                                                                                                                                                                                                                                                                                        |
 
 `runs/` and `libs/` always live in the **main checkout** of this repo, found through `git rev-parse --git-common-dir`, the same way `scripts/bench-lock` finds `.bench-lock/`. Every worktree reads and writes the same data, and removing a worktree can't delete it. `COSTMODEL_RUNS_DIR` and `COSTMODEL_LIBS_DIR` override the locations. `dist/` is per checkout, because each checkout may have different arm code.
 
@@ -224,8 +225,47 @@ Limits:
 
 - Counts are exact and repeat across runs. Times from one 8 s run vary by up to ±25%.
 - The default unit costs come from the list harness. Real selectors cost 0.3–3.6 µs per check against 0.13–0.20 in the harness, so `estUs` is a reference, not a prediction.
-- Only Redux stores are wrapped. Checks done inside React (`use(store)`, `useSyncExternalStore` without a selector, context) aren't counted, and the gap before React starts rendering isn't separated from render. Build-time instrumentation of React is planned to cover both.
+- Only Redux stores are wrapped. Without an instrumented build, checks done inside React (`useSyncExternalStore` without a selector, context) aren't counted, and the gap before React starts rendering isn't separated from render. `use(store)` readers aren't counted in either build.
 - It can't measure locality; the walk sees which fibers were visited, not where they sit in memory.
+
+## React build instrumentation
+
+`COSTMODEL_INSTRUMENT` makes `scripts/build.ts` and `costmodel/scripts/build.ts` insert callbacks into named functions in the React DOM build. It's off by default, and normal builds are unchanged.
+
+| Value             | What it inserts                                                      |
+| ----------------- | -------------------------------------------------------------------- |
+| unset, `off`, `0` | nothing                                                              |
+| `phases`          | timestamps and render pass tracking (7 sites)                        |
+| `counts`, `1`     | the same, plus counters for render, check and commit work (24 sites) |
+
+The build fails if a site is missing or matches more than once.
+
+```bash
+COSTMODEL_INSTRUMENT=counts pnpm exec tsx scripts/build.ts --no-react-profiling --scenarios=price-ticker,tree-view
+ISOLATE=1 SECONDS=8 OUT=<dir> pnpm bench-lock bench -- pnpm exec tsx costmodel/meter/run.ts price-ticker tree-view
+pnpm exec tsx costmodel/instrument/parity.ts <dir>/costmeter-<time>.json
+pnpm exec tsx costmodel/instrument/fit.ts <dir>/costmeter-<time>.json
+pnpm exec tsx costmodel/instrument/check.ts
+```
+
+`ISOLATE=1` serves pages cross-origin isolated, which gives 5 µs timer steps. Rebuild without the variable before normal benchmark runs, because the instrumented files go to the same `dist/`.
+
+Each meter record gets a `cm` field with `t` (phase marks), `ms` (phase durations), `counts`, `discarded` (render counts from passes that never committed) and `passes` (lane, slices, time and outcome of each render pass). An update with a pending transition or suspended render stays open until React is idle, for at most 1 second, so it can absorb later dispatches.
+
+| File         | Contents                                                                             |
+| ------------ | ------------------------------------------------------------------------------------ |
+| `sites.ts`   | the site list and counter names                                                      |
+| `plugin.ts`  | the Vite transform                                                                   |
+| `runtime.js` | `globalThis.__CM__`: counters, timestamps, render passes, records                    |
+| `check.ts`   | instruments the installed and vendored React DOM builds and checks that they compile |
+| `parity.ts`  | compares instrumented counts with the meter's fiber walk, record by record           |
+| `fit.ts`     | fits unit costs from counts-mode records                                             |
+
+Limits:
+
+- In a record with several dispatches, the `t` marks for write and notify cover the first write and the last listener, and `ms.gap` covers only the first render. `ms.write` and `ms.notify` are sums.
+- One React root and one React DOM build per page.
+- Store libraries aren't instrumented. Write and notify marks come from the meter's Redux wrapper.
 
 ## Library builds
 

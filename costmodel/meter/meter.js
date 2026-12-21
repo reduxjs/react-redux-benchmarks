@@ -415,6 +415,7 @@
         if (g.pendingStart) {
           g.reduceMs += t - g.pendingStart
           g.pendingStart = 0
+          if (global.__CM__) global.__CM__.markWriteEnd()
         }
         if (group === g) {
           g.end = t
@@ -431,7 +432,8 @@
     }
     store.subscribe = function (listener) {
       return subscribe.call(this, function () {
-        var g = group
+        // A batched notification can arrive with no dispatch on the stack.
+        var g = listenerDepth === 0 ? openGroup() : group
         var t0 = 0
         if (g) {
           g.listenerCalls++
@@ -450,7 +452,12 @@
           return listener.apply(this, arguments)
         } finally {
           listenerDepth--
-          if (t0) g.notifyMs += performance.now() - t0
+          if (t0) {
+            var t1 = performance.now()
+            g.notifyMs += t1 - t0
+            g.end = t1
+            g.tailMeterMs = 0
+          }
           if (cm) cm.markListenerEnd()
         }
       })
